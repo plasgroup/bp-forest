@@ -1,6 +1,6 @@
 # A sequential randomized algorithm for an $\varepsilon$-approximate mode of an array with some values removed
 
-> **Removed with the host-side cache** (docs/host_hot_cache.md), its only user. This document records its design.
+> **Removed with the host-side cache** in commit b977933 (docs/host_hot_cache.md), its only user. This document records its design.
 
 ## 0. Problem and guarantee
 

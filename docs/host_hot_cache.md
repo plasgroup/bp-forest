@@ -1,6 +1,6 @@
 # Host-side cache
 
-> **Removed.** B+-Forest no longer has this mechanism. This document records its design as it was; the code,
+> **Removed** in commit b977933. B+-Forest no longer has this mechanism. This document records its design as it was; the code,
 > option, and test it names no longer exist.
 
 A mechanism that copies a KV pair to the host and serves most point queries on that key at the host (all gets;
