@@ -57,8 +57,8 @@ The result of carving out a hot range. A 4-tuple of the data range (`pairs_range
 the estimated load (`load`), and the base partition it was carved from (`origin`). Carving starts from two places:
 
 - `find_relatively_hot_ranges` -- carves hot ranges out of the cold region
-- `split_hot_range_equal_load` (`bpforest/inc/split_hot_range.hpp`) -- when an existing hot range overheats,
-  splits it into pieces of equal load
+- `split_hot_range` (`bpforest/inc/split_hot_range.hpp`) -- splits a hot range carved out of the cold
+  region, or an existing one that overheats, into pieces (docs/rebalancing-algorithm.md §6.2)
 
 Both only pass the carved pieces to the caller through a hook;
 the hooks on the repartition worker side assemble them into `NewHotRange`s.

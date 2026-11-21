@@ -11,7 +11,6 @@
 #include "parallel.hpp"
 #include "partition.hpp"
 #include "workload_types.h"
-#include "xoshiro256pp.hpp"
 
 #include <any>
 #include <array>
@@ -20,7 +19,6 @@
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <optional>
 #include <ostream>
 #include <tuple>
 #include <type_traits>
@@ -28,7 +26,23 @@
 #include <vector>
 
 
-template <typename Query, typename Result>
+template <typename PointQuery>
+struct PointQueryToKey {
+    // key_uint64_t operator()(const PointQuery&) const;
+};
+template <>
+struct PointQueryToKey<key_uint64_t> {
+    key_uint64_t operator()(key_uint64_t key) const { return key; }
+};
+template <>
+struct PointQueryToKey<KVPair> {
+    key_uint64_t operator()(const KVPair& pair) const { return pair.key; }
+};
+
+template <typename Query>
+constexpr bool IsPointQuery = std::is_invocable_v<PointQueryToKey<Query>, Query>;
+
+template <typename Query, typename Result, bool = IsPointQuery<Query>>
 struct QueryDataPerRange {
     // qrys[idx_host_thread][idx_qry]
     std::vector<std::vector<Query>> qrys;
@@ -42,8 +56,25 @@ struct QueryDataPerRange {
     void clear();
     void clear_for_thread(unsigned tid);
 };
+template <typename Query, typename Result>
+struct QueryDataPerRange<Query, Result, false> {
+    // qrys[idx_host_thread][idx_qry]
+    std::vector<std::vector<Query>> qrys;
+    // orig_idxs[idx_host_thread][idx_qry]
+    std::vector<std::vector<uint32_t>> orig_idxs;
+    // results[idx_host_thread][idx_qry]
+    std::vector<ExtendableBuffer<Result>> results;
+    uint32_t nr_qrys;
+    // loads[idx_host_thread]
+    std::vector<CachelineAligned<uint32_t>> loads;
+    uint32_t load;
+
+    explicit QueryDataPerRange(unsigned nr_threads) : qrys(nr_threads), orig_idxs(nr_threads), results(nr_threads), loads(nr_threads) {}
+    void clear();
+    void clear_for_thread(unsigned tid);
+};
 template <typename Query>
-struct QueryDataPerRange<Query, void> {
+struct QueryDataPerRange<Query, void, true> {
     std::vector<std::vector<Query>> qrys;
     uint32_t nr_qrys;
 
@@ -54,7 +85,7 @@ struct QueryDataPerRange<Query, void> {
 //! delete: routing reports which of this tree's partitions have their
 //! smallest live key deleted, besides where each query goes.
 template <>
-struct QueryDataPerRange<key_uint64_t, uint8_t> {
+struct QueryDataPerRange<key_uint64_t, uint8_t, true> {
     std::vector<std::vector<key_uint64_t>> qrys;
     std::vector<std::vector<uint32_t>> orig_idxs;
     std::vector<ExtendableBuffer<uint8_t>> results;
@@ -93,7 +124,6 @@ struct BPForestParameter {
     bool enable_dynamic_repartition = true;
     bool enable_incremental = true;
     bool enable_hot_split = true;
-    bool enable_hot_cache = true;
     bool enable_hot_early_stop = true;
     // BPForest resolves this spec to a concrete policy at construction using ndpus.
     OverloadThresholdSpec overload_threshold_spec = HighWatermarkRatio{1.05};
@@ -241,32 +271,11 @@ private:
     const Param param;
 
     const OverloadThreshold overload_threshold{param.overload_threshold_spec};
-    ExtendableBuffer<bool> hot_split_failed{nr_base_parts};
-    // The split piece kept on the original host.  A separate buffer rather
-    // than InputHeader fields: InputHeader's union is clobbered by the
-    // TASK_MOVE_HOT rewrite before this is consumed.  `active` is reset every
-    // batch in the hot pre-filter loop.
-    struct KeptHotPiece {
-        bool active = false;
-        PairsRange pairs_range;
-        KeyRange key_range;
-        uint32_t load = 0;
-        dpu_id_t origin = 0;
-    };
-    ExtendableBuffer<KeptHotPiece> kept_hot{nr_base_parts};
-    // Pieces[1..] emitted by the hot-split pass 1, indexed by source DPU.
-    // A member rather than a per-batch local so the inner vectors keep their
-    // capacity across batches; entries are cleared at the top of pass 1.
+    // The pieces the hot pass splits each DPU's hot range into, piece[0]
+    // staying on that DPU. A member rather than a per-batch local so the inner
+    // vectors keep their capacity across batches; entries are cleared at the
+    // top of the hot pass.
     std::vector<std::vector<NewHotRange>> hot_split_plans = std::vector<std::vector<NewHotRange>>(nr_base_parts);
-
-    //! The pair a hot partition's queries pile onto, served by the host
-    //! (docs/host_hot_cache.md): slot `d` holds DPU `d`'s, with the value
-    //! `NOT_FOUND_VALUE` when there is none.
-    const ExtendableBuffer<KVPair> hot_cache{nr_base_parts};
-    enum class HotCacheState : uint8_t { Empty,
-        Pair,
-        KeyOnly };
-    const ExtendableBuffer<HotCacheState> hot_cache_state{nr_base_parts};
 
     TaskID last_qry_type = TASK_NONE;
     QueryData<key_uint64_t, value_int64_t> get_queries{nr_base_parts, get_parallelism()};
@@ -280,32 +289,12 @@ private:
         bool cold, hot;
     };
     const ExtendableBuffer<QuerySource> moved_query_sources{nr_base_parts};
-    const ExtendableBuffer<bool> newly_cached{nr_base_parts};
-    const ExtendableBuffer<bool> hot_load_check{nr_base_parts};
 
     const ExtendableBuffer<InputHeader> input_headers{nr_base_parts};
 
     // for insert queries
     const ExtendableBuffer<CachelineAligned<key_uint64_t>> new_min_keys{get_parallelism()};
 
-    struct HotCacheHits {
-        ExtendableBuffer<uint32_t> served;     //!< per slot, how many queries the cache served
-        ExtendableBuffer<uint32_t> forwarded;  //!< per slot, the query the DPU is to see
-        std::vector<dpu_id_t> touched;
-        std::vector<std::pair<uint32_t, uint32_t>> dedup;  //!< pred queries copying the forwarded one's result
-
-        explicit HotCacheHits(dpu_id_t nr_slots);
-        bool hit(dpu_id_t slot);
-        void clear();
-    };
-    std::vector<HotCacheHits> hot_cache_hits = [this] {
-        std::vector<HotCacheHits> result;
-        result.reserve(get_parallelism());
-        for (unsigned tid = 0; tid < get_parallelism(); tid++) {
-            result.emplace_back(nr_base_parts);
-        }
-        return result;
-    }();
 
     //! @name min-refresh questions of one delete batch
     //! Grouped by DPU: DPU d owns `[refresh_begin[d], refresh_begin[d + 1])` of
@@ -349,9 +338,8 @@ private:
     const ExtendableBuffer<KeyRange> cold_key_ranges{nr_base_parts * 2};
     const ExtendableBuffer<std::pair<dpu_id_t, uint32_t /* load */>> cold_loads{nr_base_parts};
     const ExtendableBuffer<uint32_t /* npairs */> cold_npairs_list{nr_base_parts};
-    //! The extra slot holds the piece carve_new_hots() merges away.
-    const ExtendableBuffer<NewHotRange> new_hots{nr_base_parts + 1};
-    inline static thread_local ExtendableBuffer<uint32_t> chunk2load, hot_qrys_ends;
+    const ExtendableBuffer<NewHotRange> new_hots{nr_base_parts};
+    inline static thread_local ExtendableBuffer<uint32_t> chunk2load;
 
     // pass intermediate data to parallel workers
     std::any any_tmp_data;
@@ -400,19 +388,11 @@ private:
     template <typename Query, typename Result>
     using TmpDataForRouteQueries = const std::tuple<uint32_t, const Query*, QueryData<Query, Result>*, Result*>;
 
-    template <typename Query, typename Result>
     ptrdiff_t part_index_of_point_query(key_uint64_t key) const;
     template <typename Query, typename Result>
     void reroute_after_repartition(uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed);
     template <typename Query, typename Result>
-    void absorb_new_caches(uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed);
-    template <typename Query, typename Result>
     void resweep_routed_queries_impl(unsigned tid);
-    template <typename Query, typename Result>
-    void absorb_cached_queries_impl(unsigned tid);
-    template <typename Query, typename Result>
-    void mark_hot_split_failures(uint32_t nr_queries, const QueryData<Query, Result>& routed);
-    void clear_repartition_marks();
     template <typename Query, typename Result>
     void route_single_point_query(
         uint32_t idx_qry, const Query& qry, Result* result,
@@ -424,8 +404,6 @@ private:
         QueryData<Query, Result>& routed,
         unsigned tid);
 
-    template <typename Query, typename Result>
-    void route_point_query_to_tree(uint32_t idx_qry, const Query& qry, QueryData<Query, Result>& routed, unsigned tid, size_t idx_part);
 
     template <typename Query, typename Result>
     void route_single_range_query(
@@ -485,28 +463,11 @@ private:
     template <typename Query, typename Result>
     void full_repartition_worker(unsigned tid);
 
-    struct HotCacheCandidate {
-        KVPair pair;
-        uint32_t nr_qrys;
-        bool has_value;
-    };
-    //! @brief The pair the most queries of a hot partition go to, by the
-    //! sampling of docs/hot_key_finding.md, which takes the pair this DPU has
-    //! cached as one of the candidates.
-    template <typename Query, typename Result>
-    std::optional<HotCacheCandidate> find_hot_cache_candidate(const ChunkedPairsRange& hot, const QueryDataPerRange<Query, Result>& routed, dpu_id_t dpu) const;
+    uint32_t dpu_share(uint64_t total_load) const;
     uint32_t cold_load_goal(uint64_t total_load) const;
     uint32_t hot_load_goal(uint64_t total_load) const;
     dpu_id_t carve_new_hots(const ChunkedPairsRange& hot, const KeyRange& key_range, uint32_t load, dpu_id_t origin,
         dpu_id_t room, uint32_t hot_load, uint32_t load_goal, NewHotRange* out) const;
-    template <typename Query, typename Result>
-    bool relieve_overloaded_hot(dpu_id_t dpu, const PairsRange& pairs_range, uint32_t hot_cnt_goal, const QueryDataPerRange<Query, Result>& routed_hot);
-    template <typename Query, typename Result>
-    void relieve_overloaded_hots(dpu_id_t nr_new_hots, uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed);
-    void drop_hot_cache_pair(dpu_id_t dpu, const char* reason);
-    void evict_deleted_hot_cache_pairs();
-    uint32_t nr_hot_cache_hits() const;
-    void log_hot_cache_hits() const;
 };
 
 

@@ -28,7 +28,6 @@
 #include <array>
 #include <cassert>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -39,17 +38,15 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
-#include <optional>
 #include <ostream>
-#include <random>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 
-template <typename Query, typename Result>
-inline void QueryDataPerRange<Query, Result>::clear()
+template <typename Query, typename Result, bool PointQuery>
+inline void QueryDataPerRange<Query, Result, PointQuery>::clear()
 {
     for (auto& vec : qrys) {
         vec.clear();
@@ -58,31 +55,51 @@ inline void QueryDataPerRange<Query, Result>::clear()
         vec.clear();
     }
 }
-template <typename Query, typename Result>
-inline void QueryDataPerRange<Query, Result>::clear_for_thread(unsigned tid)
+template <typename Query, typename Result, bool PointQuery>
+inline void QueryDataPerRange<Query, Result, PointQuery>::clear_for_thread(unsigned tid)
 {
     qrys[tid].clear();
     orig_idxs[tid].clear();
 }
+template <typename Query, typename Result>
+inline void QueryDataPerRange<Query, Result, false>::clear()
+{
+    for (auto& vec : qrys) {
+        vec.clear();
+    }
+    for (auto& vec : orig_idxs) {
+        vec.clear();
+    }
+    for (auto& count : loads) {
+        count.get() = 0;
+    }
+}
+template <typename Query, typename Result>
+inline void QueryDataPerRange<Query, Result, false>::clear_for_thread(unsigned tid)
+{
+    qrys[tid].clear();
+    orig_idxs[tid].clear();
+    loads[tid].get() = 0;
+}
 template <typename Query>
-inline void QueryDataPerRange<Query, void>::clear()
+inline void QueryDataPerRange<Query, void, true>::clear()
 {
     for (auto& vec : qrys) {
         vec.clear();
     }
 }
 template <typename Query>
-inline void QueryDataPerRange<Query, void>::clear_for_thread(unsigned tid)
+inline void QueryDataPerRange<Query, void, true>::clear_for_thread(unsigned tid)
 {
     qrys[tid].clear();
 }
-inline void QueryDataPerRange<key_uint64_t, uint8_t>::clear()
+inline void QueryDataPerRange<key_uint64_t, uint8_t, true>::clear()
 {
     for (unsigned tid = 0; tid < qrys.size(); tid++) {
         clear_for_thread(tid);
     }
 }
-inline void QueryDataPerRange<key_uint64_t, uint8_t>::clear_for_thread(unsigned tid)
+inline void QueryDataPerRange<key_uint64_t, uint8_t, true>::clear_for_thread(unsigned tid)
 {
     qrys[tid].clear();
     orig_idxs[tid].clear();
@@ -130,34 +147,27 @@ inline void QueryData<Query, Result>::clear_for_thread(unsigned tid)
 }
 
 
-template <typename PointQuery>
-struct PointQueryToKey {
-    // key_uint64_t operator()(const PointQuery&) const;
-};
-template <>
-struct PointQueryToKey<key_uint64_t> {
-    key_uint64_t operator()(key_uint64_t key) const { return key; }
-};
-template <>
-struct PointQueryToKey<KVPair> {
-    key_uint64_t operator()(const KVPair& pair) const { return pair.key; }
-};
-
-template <typename Query>
-constexpr bool IsPointQuery = std::is_invocable_v<PointQueryToKey<Query>, Query>;
-
-// predecessor query: key in, KVPair (predecessor pair) out.  Distinct (Query,
-// Result) pair from GET's <key_uint64_t, value_int64_t> so its routing /
-// not_found specializations do not collide.
+//! The load resharding weighs a routed range by: its queries for point
+//! queries, the begins and ends of its queries for range queries.
 template <typename Query, typename Result>
-constexpr bool IsPredecessorQuery = std::is_same_v<Query, key_uint64_t>&& std::is_same_v<Result, KVPair>;
+inline uint32_t load_of(const QueryDataPerRange<Query, Result>& routed)
+{
+    if constexpr (IsPointQuery<Query>) {
+        return routed.nr_qrys;
+    } else {
+        return routed.load;
+    }
+}
+//! The load of a batch of `nr_queries` queries, in the unit of load_of.
+template <typename Query>
+inline uint64_t total_load_of(uint32_t nr_queries)
+{
+    return uint64_t{nr_queries} * (IsPointQuery<Query> ? 1 : 2);
+}
 
 // delete query: key in, "was it there" flag out.
 template <typename Query, typename Result>
 constexpr bool IsDeleteQuery = std::is_same_v<Query, key_uint64_t>&& std::is_same_v<Result, uint8_t>;
-
-template <typename Query, typename Result>
-constexpr bool IsGetQuery = std::is_same_v<Query, key_uint64_t>&& std::is_same_v<Result, value_int64_t>;
 
 template <typename Query, typename Result>
 constexpr bool IsInsertQuery = std::is_same_v<Query, KVPair>&& std::is_same_v<Result, void>;
@@ -190,9 +200,7 @@ inline BPForest::BPForest(const Param& param)
 
     any_tmp_data.reset();
 
-    std::fill_n(&hot_cache[0], nr_base_parts, KVPair{0, NOT_FOUND_VALUE});
-    std::fill_n(&hot_cache_state[0], nr_base_parts, HotCacheState::Empty);
-    clear_repartition_marks();
+    std::fill_n(&moved_query_sources[0], nr_base_parts, QuerySource{false, false});
 }
 inline void BPForest::set_numa_affinity(unsigned tid)
 {
@@ -354,7 +362,6 @@ inline void BPForest::distribute_data_based_on_partitions(const KVPair sorted_pa
         if (dest.is_hot) {
             hot_ranges[dest.dpu] = passed;
             nr_pairs[dest.dpu].get()[1] = input_headers[dest.dpu].init.nr_hot_pairs = static_cast<uint32_t>(passed.npairs());
-            hot_split_failed[dest.dpu] = false;
         } else {
             LinkedPairsRange& cold_range = cold_ranges[cold_count++];
             cold_range = passed;
@@ -577,13 +584,6 @@ inline void BPForest::route_queries(
 
     parallel_run(&BPForest::route_clear_impl<Query, Result>);
     parallel_run(&BPForest::route_queries_impl<Query, Result>);
-    if constexpr (IsInsertQuery<Query, Result>) {
-        for (const HotCacheHits& hits : hot_cache_hits) {
-            for (const dpu_id_t slot : hits.touched) {
-                hot_cache[slot].value = queries[hits.forwarded[slot]].value;
-            }
-        }
-    }
     parallel_run(&BPForest::route_accumulate_impl<Query, Result>);
 
     any_tmp_data.reset();
@@ -596,7 +596,6 @@ inline void BPForest::route_clear_impl(unsigned tid)
     QueryData<Query, Result>* routed;
     std::tie(std::ignore, std::ignore, routed, std::ignore) = *std::any_cast<const TmpData*>(any_tmp_data);
     routed->clear_for_thread(tid);
-    hot_cache_hits[tid].clear();
 }
 template <typename Query, typename Result>
 inline void BPForest::route_accumulate_impl(unsigned tid)
@@ -612,12 +611,21 @@ inline void BPForest::route_accumulate_impl(unsigned tid)
 
     for (dpu_id_t idx = idx_begin; idx < idx_end; idx++) {
         size_t nr_cold = 0, nr_hot = 0;
+        [[maybe_unused]] uint32_t cold_load = 0, hot_load = 0;
         for (unsigned t = 0; t < nr_threads; t++) {
             nr_cold += routed->cold[idx].qrys[t].size();
             nr_hot += routed->hot[idx].qrys[t].size();
+            if constexpr (!IsPointQuery<Query>) {
+                cold_load += routed->cold[idx].loads[t].get();
+                hot_load += routed->hot[idx].loads[t].get();
+            }
         }
         routed->cold[idx].nr_qrys = static_cast<uint32_t>(nr_cold);
         routed->hot[idx].nr_qrys = static_cast<uint32_t>(nr_hot);
+        if constexpr (!IsPointQuery<Query>) {
+            routed->cold[idx].load = cold_load;
+            routed->hot[idx].load = hot_load;
+        }
 
         if constexpr (!std::is_same_v<Result, void>) {
             for (unsigned t = 0; t < nr_threads; t++) {
@@ -627,7 +635,6 @@ inline void BPForest::route_accumulate_impl(unsigned tid)
         }
     }
 }
-template <typename Query, typename Result>
 inline ptrdiff_t BPForest::part_index_of_point_query(const key_uint64_t key) const
 {
     return std::upper_bound(parts.begins.begin(), parts.begins.end(), key) - parts.begins.begin() - 1;
@@ -640,52 +647,12 @@ inline void BPForest::reroute_after_repartition(uint32_t nr_queries, const Query
         const TmpData tmp_data{nr_queries, queries, &routed, results};
         any_tmp_data = &tmp_data;
         parallel_run(&BPForest::resweep_routed_queries_impl<Query, Result>);
-        parallel_run(&BPForest::absorb_cached_queries_impl<Query, Result>);
         parallel_run(&BPForest::route_accumulate_impl<Query, Result>);
         any_tmp_data.reset();
 
         std::fill_n(&moved_query_sources[0], nr_base_parts, QuerySource{false, false});
-        std::fill_n(&newly_cached[0], nr_base_parts, false);
     } else {
         route_queries(nr_queries, queries, results, routed);
-    }
-}
-template <typename Query, typename Result>
-inline void BPForest::absorb_new_caches(uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed)
-{
-    if constexpr (IsPointQuery<Query> && !IsDeleteQuery<Query, Result>) {
-        using TmpData = TmpDataForRouteQueries<Query, Result>;
-        const TmpData tmp_data{nr_queries, queries, &routed, results};
-        any_tmp_data = &tmp_data;
-        parallel_run(&BPForest::absorb_cached_queries_impl<Query, Result>);
-        parallel_run(&BPForest::route_accumulate_impl<Query, Result>);
-        any_tmp_data.reset();
-
-        std::fill_n(&newly_cached[0], nr_base_parts, false);
-    }
-}
-inline void BPForest::clear_repartition_marks()
-{
-    std::fill_n(&moved_query_sources[0], nr_base_parts, QuerySource{false, false});
-    std::fill_n(&newly_cached[0], nr_base_parts, false);
-    std::fill_n(&hot_load_check[0], nr_base_parts, false);
-}
-template <typename Query, typename Result>
-inline void BPForest::mark_hot_split_failures(const uint32_t nr_queries, const QueryData<Query, Result>& routed)
-{
-    const uint32_t hot_cnt_goal = hot_load_goal(nr_queries);
-    for (dpu_id_t dpu = 0; dpu < nr_base_parts; dpu++) {
-        if (!hot_load_check[dpu]) {
-            continue;
-        }
-        hot_load_check[dpu] = false;
-        const uint32_t load = routed.hot[dpu].nr_qrys;
-        if (load > hot_cnt_goal) {
-            hot_split_failed[dpu] = true;
-            if (partitioning_log) {
-                *partitioning_log << "nosplit hot " << dpu << " reason over_goal load " << load << '\n';
-            }
-        }
     }
 }
 template <typename Query, typename Result>
@@ -704,7 +671,7 @@ inline void BPForest::resweep_routed_queries_impl(unsigned tid)
             std::vector<Query>& qrys = from.qrys[tid];
             size_t nr_kept = 0;
             for (size_t i = 0, nr_qrys = qrys.size(); i < nr_qrys; i++) {
-                const ptrdiff_t idx_part = part_index_of_point_query<Query, Result>(PointQueryToKey<Query>{}(qrys[i]));
+                const ptrdiff_t idx_part = part_index_of_point_query(PointQueryToKey<Query>{}(qrys[i]));
                 assert((IsInsertQuery<Query, Result>) || idx_part >= 0);
                 const QueryDest& dest = parts.dests[idx_part < 0 ? 0 : static_cast<size_t>(idx_part)];
                 if (dest.dpu == idx_dpu && dest.is_hot == src_is_hot) {
@@ -725,53 +692,6 @@ inline void BPForest::resweep_routed_queries_impl(unsigned tid)
             if constexpr (!std::is_same_v<Result, void>) {
                 from.orig_idxs[tid].resize(nr_kept);
             }
-        }
-    }
-}
-template <typename Query, typename Result>
-inline void BPForest::absorb_cached_queries_impl(unsigned tid)
-{
-    if constexpr (IsGetQuery<Query, Result> || IsPredecessorQuery<Query, Result>) {
-        using TmpData = TmpDataForRouteQueries<Query, Result>;
-        QueryData<Query, Result>* routed;
-        Result* results;
-        std::tie(std::ignore, std::ignore, routed, results) = *std::any_cast<const TmpData*>(any_tmp_data);
-
-        HotCacheHits& hits = hot_cache_hits[tid];
-        for (dpu_id_t slot = 0; slot < nr_base_parts; slot++) {
-            if (!newly_cached[slot]) {
-                continue;
-            }
-            assert(hot_cache_state[slot] != HotCacheState::Empty);
-            const key_uint64_t key = hot_cache[slot].key;
-            QueryDataPerRange<Query, Result>& hot = routed->hot[slot];
-            std::vector<Query>& qrys = hot.qrys[tid];
-            std::vector<uint32_t>& orig_idxs = hot.orig_idxs[tid];
-            size_t nr_kept = 0;
-            bool forwarded = false;
-            for (size_t i = 0, nr_qrys = qrys.size(); i < nr_qrys; i++) {
-                bool keep = true;
-                if (PointQueryToKey<Query>{}(qrys[i]) == key) {
-                    hits.hit(slot);
-                    if constexpr (IsGetQuery<Query, Result>) {
-                        results[orig_idxs[i]] = hot_cache[slot].value;
-                        keep = false;
-                    } else if (forwarded) {
-                        hits.dedup.emplace_back(hits.forwarded[slot], orig_idxs[i]);
-                        keep = false;
-                    } else {
-                        hits.forwarded[slot] = orig_idxs[i];
-                        forwarded = true;
-                    }
-                }
-                if (keep) {
-                    qrys[nr_kept] = qrys[i];
-                    orig_idxs[nr_kept] = orig_idxs[i];
-                    nr_kept++;
-                }
-            }
-            qrys.resize(nr_kept);
-            orig_idxs.resize(nr_kept);
         }
     }
 }
@@ -804,12 +724,6 @@ inline void BPForest::route_queries_impl(unsigned tid)
             }
         }
     }
-    if constexpr (IsInsertQuery<Query, Result>) {
-        const HotCacheHits& hits = hot_cache_hits[tid];
-        for (const dpu_id_t slot : hits.touched) {
-            route_point_query_to_tree(hits.forwarded[slot], queries[hits.forwarded[slot]], *routed, tid, hot_part[slot]);
-        }
-    }
 }
 template <typename Query, typename Result>
 inline void BPForest::route_single_point_query(
@@ -819,54 +733,18 @@ inline void BPForest::route_single_point_query(
 {
     const key_uint64_t key = PointQueryToKey<Query>{}(qry);
 
-    const ptrdiff_t idx_part = part_index_of_point_query<Query, Result>(key);
+    const ptrdiff_t idx_part = part_index_of_point_query(key);
     if (idx_part < 0) {
         not_found_in_point_query(idx_qry, qry, result, routed, tid);
         return;
     }
 
     const QueryDest& dest = parts.dests[static_cast<size_t>(idx_part)];
-    if (dest.is_hot && hot_cache[dest.dpu].key == key && hot_cache_state[dest.dpu] != HotCacheState::Empty
-        && (IsPredecessorQuery<Query, Result> || hot_cache_state[dest.dpu] == HotCacheState::Pair)) {
-        const dpu_id_t slot = dest.dpu;
-        HotCacheHits& hits = hot_cache_hits[tid];
-        const bool first = hits.hit(slot);
-        if constexpr (IsGetQuery<Query, Result>) {
-            *result = hot_cache[slot].value;
-        } else if constexpr (IsInsertQuery<Query, Result>) {
-            // the thread's last one goes, once the thread is through its range
-            hits.forwarded[slot] = idx_qry;
-        } else if constexpr (IsDeleteQuery<Query, Result>) {
-            // the thread's first one goes and gets the flag from the DPU
-            if (first) {
-                hits.forwarded[slot] = idx_qry;
-                route_point_query_to_tree(idx_qry, qry, routed, tid, static_cast<size_t>(idx_part));
-            } else {
-                *result = 0;
-            }
-        } else {
-            static_assert(IsPredecessorQuery<Query, Result>);
-            // the thread's first one goes and the rest copy its result
-            if (first) {
-                hits.forwarded[slot] = idx_qry;
-                route_point_query_to_tree(idx_qry, qry, routed, tid, static_cast<size_t>(idx_part));
-            } else {
-                hits.dedup.emplace_back(hits.forwarded[slot], idx_qry);
-            }
-        }
-        return;
-    }
-    route_point_query_to_tree(idx_qry, qry, routed, tid, static_cast<size_t>(idx_part));
-}
-template <typename Query, typename Result>
-inline void BPForest::route_point_query_to_tree(uint32_t idx_qry, const Query& qry, QueryData<Query, Result>& routed, unsigned tid, size_t idx_part)
-{
-    const QueryDest& dest = parts.dests[idx_part];
     auto& out = dest.is_hot ? routed.hot[dest.dpu] : routed.cold[dest.dpu];
     out.qrys[tid].emplace_back(qry);
 
     if constexpr (IsDeleteQuery<Query, Result>) {
-        if (PointQueryToKey<Query>{}(qry) == parts.begins[idx_part]) {
+        if (key == parts.begins[static_cast<size_t>(idx_part)]) {
             out.min_hits[tid].push_back(static_cast<uint32_t>(idx_part));
         }
     }
@@ -915,197 +793,6 @@ inline void BPForest::not_found_in_point_query<key_uint64_t, KVPair>(
     *result = KVPair{KEY_MIN, NOT_FOUND_VALUE};
 }
 
-inline BPForest::HotCacheHits::HotCacheHits(dpu_id_t nr_slots)
-    : served{nr_slots}, forwarded{nr_slots}
-{
-    std::fill_n(&served[0], nr_slots, 0u);
-}
-inline bool BPForest::HotCacheHits::hit(dpu_id_t slot)
-{
-    if (served[slot]++ == 0) {
-        touched.push_back(slot);
-        return true;
-    }
-    return false;
-}
-inline void BPForest::HotCacheHits::clear()
-{
-    for (const dpu_id_t slot : touched) {
-        served[slot] = 0;
-    }
-    touched.clear();
-    dedup.clear();
-}
-inline uint32_t BPForest::nr_hot_cache_hits() const
-{
-    uint32_t nr_hits = 0;
-    for (const HotCacheHits& hits : hot_cache_hits) {
-        for (const dpu_id_t slot : hits.touched) {
-            nr_hits += hits.served[slot];
-        }
-    }
-    return nr_hits;
-}
-inline void BPForest::log_hot_cache_hits() const
-{
-    if (partitioning_log) {
-        if (const uint32_t nr_hits = nr_hot_cache_hits(); nr_hits != 0) {
-            *partitioning_log << "cache hits " << nr_hits << '\n';
-        }
-    }
-}
-inline void BPForest::drop_hot_cache_pair(dpu_id_t dpu, const char* reason)
-{
-    if (hot_cache_state[dpu] != HotCacheState::Empty) {
-        if (partitioning_log) {
-            *partitioning_log << "cache evict " << dpu << " key " << hot_cache[dpu].key << " reason " << reason << '\n';
-        }
-        hot_cache_state[dpu] = HotCacheState::Empty;
-        hot_cache[dpu].value = NOT_FOUND_VALUE;
-    }
-}
-inline void BPForest::evict_deleted_hot_cache_pairs()
-{
-    for (const HotCacheHits& hits : hot_cache_hits) {
-        for (const dpu_id_t slot : hits.touched) {
-            drop_hot_cache_pair(slot, "deleted");
-        }
-    }
-}
-template <typename Query, typename Result>
-inline std::optional<BPForest::HotCacheCandidate> BPForest::find_hot_cache_candidate(const ChunkedPairsRange& hot, const QueryDataPerRange<Query, Result>& routed, const dpu_id_t dpu) const
-{
-    constexpr double delta = 0.01, epsilon = 0.1;
-    constexpr unsigned max_nr_candidates = static_cast<unsigned>(2 / epsilon) + 1;
-
-    uint32_t nr_served = 0;
-    for (const HotCacheHits& hits : hot_cache_hits) {
-        nr_served += hits.served[dpu];
-    }
-    const bool has_pair = hot_cache_state[dpu] != HotCacheState::Empty;
-    const auto keep = [&]() -> std::optional<HotCacheCandidate> {
-        if (!has_pair) {
-            return std::nullopt;
-        }
-        return HotCacheCandidate{hot_cache[dpu], nr_served, hot_cache_state[dpu] == HotCacheState::Pair};
-    };
-
-    const uint32_t nr_all = routed.nr_qrys + nr_served;
-    if (nr_served + epsilon * nr_all >= routed.nr_qrys) {
-        return keep();
-    }
-    const double scale = static_cast<double>(routed.nr_qrys) / nr_all;
-    const double eps = epsilon / scale;
-    const unsigned nr_counters = static_cast<unsigned>(std::ceil(2 / eps));
-    const unsigned k = static_cast<unsigned>(std::ceil(8 / eps * std::log(3 / delta)));
-    assert(nr_counters <= max_nr_candidates);
-
-    const size_t nr_threads = routed.qrys.size();
-    ExtendableBuffer<uint32_t>& ends = hot_qrys_ends;
-    ends.reserve(nr_threads);
-    uint32_t end = 0;
-    for (size_t t = 0; t < nr_threads; t++) {
-        ends[t] = end += static_cast<uint32_t>(routed.qrys[t].size());
-    }
-    static thread_local xoshiro256pp rng{std::random_device{}()};
-    std::uniform_int_distribution<uint32_t> index{0, routed.nr_qrys - 1};
-    const auto sample = [&] {
-        const uint32_t i = index(rng);
-        const size_t t = static_cast<size_t>(std::upper_bound(&ends[0], &ends[nr_threads], i) - &ends[0]);
-        const auto& qrys = routed.qrys[t];
-        return PointQueryToKey<Query>{}(qrys[i - (ends[t] - qrys.size())]);
-    };
-
-    key_uint64_t candidates[max_nr_candidates];
-    uint32_t counts[max_nr_candidates];
-    unsigned nr_candidates = 0;
-    for (unsigned i = 0; i < k; i++) {
-        const key_uint64_t key = sample();
-        unsigned j = 0;
-        while (j < nr_candidates && candidates[j] != key) {
-            j++;
-        }
-        if (j < nr_candidates) {
-            counts[j]++;
-        } else if (nr_candidates < nr_counters) {
-            candidates[nr_candidates] = key;
-            counts[nr_candidates] = 1;
-            nr_candidates++;
-        } else {
-            for (j = nr_candidates; j-- > 0;) {
-                if (--counts[j] == 0) {
-                    nr_candidates--;
-                    candidates[j] = candidates[nr_candidates];
-                    counts[j] = counts[nr_candidates];
-                }
-            }
-        }
-    }
-    if (nr_candidates == 0) {
-        return keep();
-    }
-
-    const auto adopt = [&](const key_uint64_t key, const uint32_t nr_qrys) -> std::optional<HotCacheCandidate> {
-        if constexpr (IsInsertQuery<Query, Result>) {
-            for (size_t t = nr_threads; t-- > 0;) {
-                const auto& qrys = routed.qrys[t];
-                for (size_t i = qrys.size(); i-- > 0;) {
-                    if (qrys[i].key == key) {
-                        return HotCacheCandidate{qrys[i], nr_qrys, true};
-                    }
-                }
-            }
-        } else {
-            const KVPair* const pair = std::lower_bound(hot.PairsRange::begin(), hot.PairsRange::end(), key,
-                [](const KVPair& lhs, key_uint64_t rhs) { return lhs.key < rhs; });
-            if (pair != hot.PairsRange::end() && pair->key == key) {
-                return HotCacheCandidate{*pair, nr_qrys, true};
-            }
-        }
-        return keep();
-    };
-
-    const unsigned m = static_cast<unsigned>(std::ceil(2 / (eps * eps) * std::log(6.0 * nr_candidates / delta)));
-    const double served_share = static_cast<double>(nr_served) / nr_all;
-    for (unsigned j = 0; j < nr_candidates; j++) {
-        counts[j] = 0;
-    }
-    for (unsigned t = 1; t <= m; t++) {
-        const key_uint64_t key = sample();
-        for (unsigned j = 0; j < nr_candidates; j++) {
-            if (candidates[j] == key) {
-                counts[j]++;
-                break;
-            }
-        }
-        if (t % nr_candidates != 0 && t != m) {
-            continue;
-        }
-        double first = -std::numeric_limits<double>::infinity(), second = first;
-        unsigned idx_first = 0;
-        for (unsigned j = 0; j < nr_candidates; j++) {
-            const double share = scale * counts[j] / t;
-            if (share > first) {
-                second = first;
-                first = share;
-                idx_first = j;
-            } else if (share > second) {
-                second = share;
-            }
-        }
-        const double radius = scale * std::sqrt(std::log(12.0 * nr_candidates * t * t / delta) / (2.0 * t));
-        const double rival = has_pair ? std::max(second + radius, served_share) : second + radius;
-        if (has_pair && served_share >= first) {
-            if (t == m || served_share >= first + radius - epsilon) {
-                return keep();
-            }
-        } else if (t == m || first - radius >= rival - epsilon) {
-            return adopt(candidates[idx_first], static_cast<uint32_t>(first / scale * routed.nr_qrys));
-        }
-    }
-    return keep();
-}
-
 template <typename Query, typename Result>
 inline void BPForest::route_single_range_query(
     uint32_t idx_qry, const Query& orig_qry, Result*,
@@ -1120,22 +807,25 @@ inline void BPForest::route_single_range_query(
         return;
     }
 
-    auto it = std::upper_bound(parts.begins.begin(), parts.begins.end(), range.begin);
-    size_t idx;
-    if (it != parts.begins.begin()) {
-        idx = static_cast<size_t>(it - parts.begins.begin()) - 1;  // points to the partition that contains qry.range.begin
-    } else {
-        idx = 0;
+    const auto it = std::upper_bound(parts.begins.begin(), parts.begins.end(), range.begin);
+    const bool begin_inside = it != parts.begins.begin();
+    size_t idx = begin_inside ? static_cast<size_t>(it - parts.begins.begin()) - 1 : 0;  // the partition that contains qry.range.begin
+    const auto out_of = [&](size_t idx_part) -> QueryDataPerRange<Query, Result>& {
+        const QueryDest& dest = parts.dests[idx_part];
+        return dest.is_hot ? routed.hot[dest.dpu] : routed.cold[dest.dpu];
+    };
+    if (begin_inside) {
+        out_of(idx).loads[tid].get()++;
     }
 
     for (;;) {
-        const QueryDest& dest = parts.dests[idx];
-        auto& out = dest.is_hot ? routed.hot[dest.dpu] : routed.cold[dest.dpu];
+        auto& out = out_of(idx);
         ++idx;
         if (idx == parts.begins.size() || orig_qry_end < parts.begins[idx]) {
             range.end = orig_qry_end;
             out.qrys[tid].push_back(tmp_qry);
             out.orig_idxs[tid].push_back(idx_qry);
+            out.loads[tid].get()++;
             return;
         } else {
             range.end = parts.begins[idx] - 1;
@@ -1349,7 +1039,6 @@ inline void BPForest::execute_in_dpus(TaskID task_no, QueryData<Query, Result>& 
     const SendTail& send_tail, const RecvTail& recv_tail)
 {
     last_qry_type = task_no;
-    log_hot_cache_hits();
 
     // The result region starts past the whole payload, the same distance in on
     // every DPU, so that one offset drives the transfer back.
@@ -1464,9 +1153,6 @@ inline void BPForest::postprocess_of_pred_impl(unsigned tid)
             }
         }
     }
-    for (const auto& [idx_forwarded, idx_qry] : hot_cache_hits[tid].dedup) {
-        results[idx_qry] = results[idx_forwarded];
-    }
 }
 
 inline void BPForest::batch_insert(uint32_t nr_queries, const KVPair pairs[])
@@ -1502,7 +1188,6 @@ inline void BPForest::batch_delete(uint32_t nr_queries, const key_uint64_t keys[
     execute_in_dpus(TASK_DELETE, delete_queries, RefreshRequestTail{this}, RefreshResponseTail{this});
     postprocess_of_delete(existed);
     apply_delete_refresh_responses();
-    evict_deleted_hot_cache_pairs();
 }
 inline void BPForest::build_delete_refresh_requests()
 {
@@ -1999,6 +1684,10 @@ inline void find_relatively_hot_ranges(LinkedList<ChunkedPairsRange>& list, cons
     }
 }
 
+inline uint32_t BPForest::dpu_share(uint64_t total_load) const
+{
+    return static_cast<uint32_t>((param.more_hotness * total_load + nr_base_parts - 1) / nr_base_parts);
+}
 inline uint32_t BPForest::cold_load_goal(uint64_t total_load) const
 {
     const uint64_t alpha = param.balancing;
@@ -2021,77 +1710,12 @@ inline dpu_id_t BPForest::carve_new_hots(const ChunkedPairsRange& hot, const Key
     }
 
     dpu_id_t nr_pieces = 0;
-    split_hot_range_equal_load(hot, load, nr_target_pieces, key_range.end,
-        [&](PairsRange pairs_range, KeyRange piece_key_range, uint32_t piece_load, uint32_t) {
+    split_hot_range(hot, load, nr_target_pieces, 2 * hot_load, key_range.end,
+        [&](PairsRange pairs_range, KeyRange piece_key_range, uint32_t piece_load) {
             out[nr_pieces++] = NewHotRange{pairs_range, piece_key_range, piece_load, origin};
         });
-    assert(nr_pieces <= nr_target_pieces + 1);
-    if (nr_pieces > nr_target_pieces) {
-        NewHotRange& merged = out[nr_target_pieces - 1];
-        const NewHotRange& last = out[nr_target_pieces];
-        merged.pairs_range = {merged.pairs_range.begin(), last.pairs_range.end()};
-        merged.key_range.end = last.key_range.end;
-        merged.load += last.load;
-        nr_pieces = nr_target_pieces;
-    }
     return nr_pieces;
 }
-template <typename Query, typename Result>
-inline bool BPForest::relieve_overloaded_hot(const dpu_id_t dpu, const PairsRange& pairs_range, const uint32_t hot_cnt_goal, const QueryDataPerRange<Query, Result>& routed_hot)
-{
-    uint32_t load = routed_hot.nr_qrys;
-    if (load <= hot_cnt_goal) {
-        return false;
-    }
-
-    hot_load_check[dpu] = true;
-
-    bool cached = false;
-    if constexpr (IsPointQuery<Query> && !IsDeleteQuery<Query, Result>) {
-        if (param.enable_hot_cache) {
-            const std::optional<HotCacheCandidate> cacheable = find_hot_cache_candidate(ChunkedPairsRange{pairs_range}, routed_hot, dpu);
-            if (cacheable && (hot_cache_state[dpu] == HotCacheState::Empty || cacheable->pair.key != hot_cache[dpu].key)) {
-                drop_hot_cache_pair(dpu, "replaced");
-                hot_cache[dpu] = cacheable->pair;
-                hot_cache_state[dpu] = cacheable->has_value ? HotCacheState::Pair : HotCacheState::KeyOnly;
-                newly_cached[dpu] = true;
-                if (partitioning_log) {
-                    *partitioning_log << "cache hot " << dpu << " key " << cacheable->pair.key << " nqrys " << cacheable->nr_qrys << " load " << load << '\n';
-                }
-                cached = true;
-            } else if (cacheable && partitioning_log) {
-                *partitioning_log << "cache keep " << dpu << " key " << hot_cache[dpu].key << " served " << cacheable->nr_qrys << '\n';
-            }
-        }
-    }
-    return cached;
-}
-template <typename Query, typename Result>
-inline void BPForest::relieve_overloaded_hots(const dpu_id_t nr_new_hots, const uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed)
-{
-    if (!param.enable_hot_split) {
-        return;
-    }
-    ScopedTimer t{Timer, "relieve"};
-
-    const uint32_t hot_cnt_goal = hot_load_goal(nr_queries);
-    bool cached = false;
-    for (dpu_id_t idx_hot = 0; idx_hot < nr_new_hots; idx_hot++) {
-        const dpu_id_t idx_dpu = cold_loads[idx_hot].first;
-        cached |= relieve_overloaded_hot(idx_dpu, new_hots[idx_hot].pairs_range, hot_cnt_goal, routed.hot[idx_dpu]);
-    }
-    for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
-        if (kept_hot[idx_dpu].active) {
-            cached |= relieve_overloaded_hot(idx_dpu, kept_hot[idx_dpu].pairs_range, hot_cnt_goal, routed.hot[idx_dpu]);
-        }
-    }
-
-    if (cached) {
-        absorb_new_caches(nr_queries, queries, results, routed);
-    }
-    mark_hot_split_failures(nr_queries, routed);
-}
-
 template <typename Query, typename Result>
 inline void BPForest::repartition(uint32_t nr_queries, const Query queries[], Result* results, QueryData<Query, Result>& routed)
 {
@@ -2122,10 +1746,6 @@ inline void BPForest::full_repartition(const uint32_t nr_queries, const Query qu
 
     if (partitioning_log) {
         *partitioning_log << "start full resharding" << '\n';
-    }
-    for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
-        drop_hot_cache_pair(idx_dpu, "moved");
-        kept_hot[idx_dpu].active = false;
     }
 
     const size_t nr_total_pairs = retrieve_all_data(data_buf);
@@ -2178,7 +1798,6 @@ inline void BPForest::full_repartition(const uint32_t nr_queries, const Query qu
 
                 hot_ranges[idx_dpu] = new_hot.pairs_range;
                 nr_pairs[idx_dpu].get()[1] = static_cast<uint32_t>(new_hot.pairs_range.npairs());
-                hot_split_failed[idx_dpu] = false;
                 hot_entries[idx_hot] = {new_hot.key_range.begin, idx_dpu, new_hot.origin};
             }
             std::sort(&hot_entries[0], &hot_entries[tmp_data.hot_count],
@@ -2190,7 +1809,6 @@ inline void BPForest::full_repartition(const uint32_t nr_queries, const Query qu
                 ScopedTimer t{Timer, "re"};
                 route_queries(nr_queries, queries, results, routed);
             }
-            relieve_overloaded_hots(tmp_data.hot_count, nr_queries, queries, results, routed);
         }
     }
 
@@ -2208,9 +1826,9 @@ inline void BPForest::full_repartition_worker(unsigned /* tid */)
     const QueryData<Query, Result>& routed = *tmp.routed;
     const size_t nr_total_pairs = tmp.nr_total_pairs;
 
-    const uint64_t total_load = uint64_t{nr_queries} * (IsPointQuery<Query> ? 1 : 2);
+    const uint64_t total_load = total_load_of<Query>(nr_queries);
     assert(total_load != 0);
-    const uint32_t hot_load = (param.more_hotness * nr_queries * (IsPointQuery<Query> ? 1 : 2) + nr_base_parts - 1) / nr_base_parts,
+    const uint32_t hot_load = dpu_share(total_load),
                    cold_endpoint_cnt_goal = cold_load_goal(total_load),
                    hot_endpoint_cnt_goal = hot_load_goal(total_load);
 
@@ -2224,12 +1842,13 @@ inline void BPForest::full_repartition_worker(unsigned /* tid */)
     const auto get_next_idx_base = [&](const std::lock_guard<std::mutex>& /* lock */) {
         dpu_id_t idx_base;
         for (idx_base = tmp.idx_base; idx_base < nr_base_parts; idx_base++) {
-            if (!IsPointQuery<Query> || wants_hot(routed.cold[idx_base].nr_qrys, 0, hot_budget(routed.cold[idx_base].nr_qrys))) {
+            const uint32_t load = load_of(routed.cold[idx_base]);
+            if (wants_hot(load, 0, hot_budget(load))) {
                 break;
             }
 
             nr_pairs[idx_base].get() = {static_cast<uint32_t>(chunked_cold_ranges[idx_base].npairs()), 0};
-            cold_loads[idx_base] = {idx_base, routed.cold[idx_base].nr_qrys * (IsPointQuery<Query> ? 1 : 2)};
+            cold_loads[idx_base] = {idx_base, load};
         }
 
         tmp.idx_base = idx_base + 1;
@@ -2246,10 +1865,6 @@ inline void BPForest::full_repartition_worker(unsigned /* tid */)
         LinkedList<ChunkedPairsRange>& list = chunked_cold_ranges_lists[idx_base];
         assert(&base == &*list.begin());
 
-        // Counts, for each original range query, how many of its two endpoints (begin/end)
-        // fall inside this base's cold key range. This is a different metric from
-        // `routed.cold[d].nr_qrys` (which counts routed fragments after splitting at
-        // partition boundaries); do not mix the two.
         uint32_t cold_endpoint_cnt = 0;
         {
             const size_t nr_chunks = base.nchunks();
@@ -2399,7 +2014,7 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
         for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
             chunked_cold_ranges_lists[idx_dpu].clear();
         }
-        clear_repartition_marks();
+        std::fill_n(&moved_query_sources[0], nr_base_parts, QuerySource{false, false});
     }};
 
     TmpDataForIncRepartition<Query, Result> tmp_data{
@@ -2417,16 +2032,12 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
         ScopedTimer t{Timer, "retrieve"};
 
         {
-            // This pre-filter compares routed fragment counts; the later load
-            // estimation counts original endpoints in the base range, a
-            // different metric. The two thresholds are intentionally not made
-            // comparable: the slack deliberately broadens this skip to shrink
-            // the rebalanced DPU set.
             const unsigned bonferroni_family = static_cast<unsigned>(nr_base_parts) + static_cast<unsigned>(tmp_data.nr_existing_hots);
-            const uint32_t cold_cnt_goal = cold_load_goal(nr_queries);
-            const uint32_t cold_cnt_threshold = overload_threshold.threshold_for(nr_queries, cold_cnt_goal, bonferroni_family);
-            const uint32_t hot_cnt_goal = hot_load_goal(nr_queries);
-            const uint32_t hot_cnt_threshold = overload_threshold.threshold_for(nr_queries, hot_cnt_goal, bonferroni_family);
+            const uint64_t total_load = total_load_of<Query>(nr_queries);
+            const uint32_t cold_cnt_goal = cold_load_goal(total_load);
+            const uint32_t cold_cnt_threshold = overload_threshold.threshold_for(total_load, cold_cnt_goal, bonferroni_family);
+            const uint32_t hot_cnt_goal = hot_load_goal(total_load);
+            const uint32_t hot_cnt_threshold = overload_threshold.threshold_for(total_load, hot_cnt_goal, bonferroni_family);
             const bool logging = static_cast<bool>(partitioning_log);
             dpu_id_t serialized_cold_count = 0, incision_count = 0;
             bool trigger = false;
@@ -2434,13 +2045,12 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
                 InputHeader& input = input_headers[idx_dpu];
                 const dpu_id_t orig_incision_count = (base_to_nr_incisions_psum[idx_dpu] = incision_count);
 
-                const bool trigger_cold = routed.cold[idx_dpu].nr_qrys > cold_cnt_threshold,
-                           trigger_hot = param.enable_hot_split && routed.hot[idx_dpu].nr_qrys > hot_cnt_threshold && !hot_split_failed[idx_dpu];
+                const bool splittable = nr_pairs[idx_dpu].get()[1] > KVPairsChunkSize;
+                const bool trigger_cold = load_of(routed.cold[idx_dpu]) > cold_cnt_threshold,
+                           trigger_hot = param.enable_hot_split && load_of(routed.hot[idx_dpu]) > hot_cnt_threshold && splittable;
                 trigger = trigger || trigger_cold || trigger_hot;
-                const bool do_cold = routed.cold[idx_dpu].nr_qrys > cold_cnt_goal;
-                const bool do_hot = param.enable_hot_split && nr_pairs[idx_dpu].get()[1] != 0 && routed.hot[idx_dpu].nr_qrys > hot_cnt_goal;
-
-                kept_hot[idx_dpu].active = false;
+                const bool do_cold = load_of(routed.cold[idx_dpu]) > cold_cnt_goal;
+                const bool do_hot = param.enable_hot_split && load_of(routed.hot[idx_dpu]) > hot_cnt_goal && splittable;
 
                 if (trigger && !param.enable_incremental) {
                     if (logging) {
@@ -2611,8 +2221,8 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
 
         parallel_run(&BPForest::incremental_repartition_worker_hot<Query, Result>);
 
-        // Falling back here is safe because pass 1 has not touched `parts`,
-        // kept_hot, or new_hots.
+        // Falling back here is safe because the hot pass has not touched
+        // `parts` or `new_hots`.
         if (tmp_data.nr_existing_hots + tmp_data.hot_count + tmp_data.nr_new_pieces > nr_base_parts) {
             return Balanced::No;
         }
@@ -2620,27 +2230,12 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
 
     for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
         const auto& pieces = hot_split_plans[idx_dpu];
-        if (pieces.empty()) {
-            continue;
-        }
-
-        kept_hot[idx_dpu].active = true;
-        kept_hot[idx_dpu].pairs_range = pieces[0].pairs_range;
-        kept_hot[idx_dpu].key_range = pieces[0].key_range;
-        kept_hot[idx_dpu].load = pieces[0].load;
-        kept_hot[idx_dpu].origin = pieces[0].origin;
-        hot_ranges[idx_dpu] = PairsRange{nullptr, nullptr};  // set to piece[0] at re-installation below
-
         for (size_t idx_piece = 1; idx_piece < pieces.size(); idx_piece++) {
             new_hots[tmp_data.hot_count++] = pieces[idx_piece];
         }
     }
 
-    if (tmp_data.hot_count == 0) {
-        absorb_new_caches(nr_queries, queries, results, routed);
-        mark_hot_split_failures(nr_queries, routed);
-        return Balanced::Yes;
-    }
+    assert(tmp_data.hot_count > 0);
 
     for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
         // Only DPUs whose cold tree was actually carved: do_hot-only
@@ -2666,7 +2261,6 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
 
         hot_ranges[idx_dpu] = new_hot.pairs_range;
         nr_pairs[idx_dpu].get()[1] = static_cast<uint32_t>(new_hot.pairs_range.npairs());
-        hot_split_failed[idx_dpu] = false;
         hot_entries[nr_hot_entries++] = {new_hot.key_range.begin, idx_dpu, new_hot.origin};
     }
 
@@ -2674,14 +2268,10 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
     // piece[0]: it already holds the left edge, so rebuilding its hot tree
     // from piece[0] needs no data movement.
     for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
-        if (kept_hot[idx_dpu].active) {
-            hot_ranges[idx_dpu] = kept_hot[idx_dpu].pairs_range;
-            nr_pairs[idx_dpu].get()[1] = static_cast<uint32_t>(kept_hot[idx_dpu].pairs_range.npairs());
-            hot_split_failed[idx_dpu] = false;
-            hot_entries[nr_hot_entries++] = {kept_hot[idx_dpu].key_range.begin, idx_dpu, kept_hot[idx_dpu].origin};
-            if (hot_cache[idx_dpu].key < kept_hot[idx_dpu].key_range.begin || kept_hot[idx_dpu].key_range.end + 1 < hot_cache[idx_dpu].key) {
-                drop_hot_cache_pair(idx_dpu, "moved");
-            }
+        if (const auto& pieces = hot_split_plans[idx_dpu]; !pieces.empty()) {
+            hot_ranges[idx_dpu] = pieces[0].pairs_range;
+            nr_pairs[idx_dpu].get()[1] = static_cast<uint32_t>(pieces[0].pairs_range.npairs());
+            hot_entries[nr_hot_entries++] = {pieces[0].key_range.begin, idx_dpu, pieces[0].origin};
         } else if (hot_part[idx_dpu] != INVALID_DPU_ID) {
             hot_entries[nr_hot_entries++] = {parts.begins[hot_part[idx_dpu]], idx_dpu, parts.origins[hot_part[idx_dpu]]};
         }
@@ -2736,8 +2326,6 @@ inline auto BPForest::incremental_repartition(uint32_t nr_queries, const Query q
         reroute_after_repartition(nr_queries, queries, results, routed);
     }
 
-    relieve_overloaded_hots(tmp_data.hot_count, nr_queries, queries, results, routed);
-
     return Balanced::Yes;
 }
 template <typename Query, typename Result>
@@ -2746,9 +2334,9 @@ inline void BPForest::log_hot_partitions(const QueryData<Query, Result>& routed,
     uint32_t exempt_over = 0, exempt_max = 0;
     for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
         const uint32_t nr_hot_pairs = nr_pairs[idx_dpu].get()[1];
-        if (nr_hot_pairs != 0 && nr_hot_pairs <= KVPairsChunkSize && routed.hot[idx_dpu].nr_qrys > hot_cnt_threshold) {
+        if (nr_hot_pairs != 0 && nr_hot_pairs <= KVPairsChunkSize && load_of(routed.hot[idx_dpu]) > hot_cnt_threshold) {
             exempt_over++;
-            exempt_max = std::max(exempt_max, routed.hot[idx_dpu].nr_qrys);
+            exempt_max = std::max(exempt_max, load_of(routed.hot[idx_dpu]));
         }
     }
     *partitioning_log << "hots " << nr_existing_hots
@@ -2763,11 +2351,11 @@ inline void BPForest::log_serialize_targets(const QueryData<Query, Result>& rout
 
     for (dpu_id_t idx_dpu = 0; idx_dpu < nr_base_parts; idx_dpu++) {
         const uint32_t nr_hot_pairs = nr_pairs[idx_dpu].get()[1];
-        if (routed.cold[idx_dpu].nr_qrys > cold_cnt_goal) {
-            log << "serialize cold " << idx_dpu << " nqrys " << routed.cold[idx_dpu].nr_qrys << " size " << nr_pairs[idx_dpu].get()[0] << '\n';
+        if (load_of(routed.cold[idx_dpu]) > cold_cnt_goal) {
+            log << "serialize cold " << idx_dpu << " nqrys " << load_of(routed.cold[idx_dpu]) << " size " << nr_pairs[idx_dpu].get()[0] << '\n';
         }
-        if (param.enable_hot_split && nr_hot_pairs != 0 && routed.hot[idx_dpu].nr_qrys > hot_cnt_goal) {
-            log << "serialize hot " << idx_dpu << " origin " << parts.origins[hot_part[idx_dpu]] << " nqrys " << routed.hot[idx_dpu].nr_qrys << " size " << nr_hot_pairs << " split_failed " << hot_split_failed[idx_dpu] << '\n';
+        if (param.enable_hot_split && load_of(routed.hot[idx_dpu]) > hot_cnt_goal && nr_hot_pairs > KVPairsChunkSize) {
+            log << "serialize hot " << idx_dpu << " origin " << parts.origins[hot_part[idx_dpu]] << " nqrys " << load_of(routed.hot[idx_dpu]) << " size " << nr_hot_pairs << '\n';
         }
     }
 }
@@ -2783,9 +2371,10 @@ inline void BPForest::incremental_repartition_worker_cold([[maybe_unused]] unsig
     const QueryData<Query, Result>& routed = *tmp.routed;
     const dpu_id_t nr_existing_hots = tmp.nr_existing_hots;
 
-    const uint32_t hot_load = (param.more_hotness * nr_queries * (IsPointQuery<Query> ? 1 : 2) + nr_base_parts - 1) / nr_base_parts;
-    const uint32_t cold_endpoint_cnt_goal = cold_load_goal(uint64_t{nr_queries} * (IsPointQuery<Query> ? 1 : 2));
-    const uint32_t hot_endpoint_cnt_goal = hot_load_goal(uint64_t{nr_queries} * (IsPointQuery<Query> ? 1 : 2));
+    const uint64_t total_load = total_load_of<Query>(nr_queries);
+    const uint32_t hot_load = dpu_share(total_load);
+    const uint32_t cold_endpoint_cnt_goal = cold_load_goal(total_load);
+    const uint32_t hot_endpoint_cnt_goal = hot_load_goal(total_load);
 
     const auto get_next_idx_dpu = [&](const std::lock_guard<std::mutex>& /* lock */) {
         if (tmp.overflow) {
@@ -2799,7 +2388,7 @@ inline void BPForest::incremental_repartition_worker_cold([[maybe_unused]] unsig
             }
 
             cold_npairs_list[idx_dpu] = 0;
-            cold_loads[idx_dpu] = {idx_dpu, routed.cold[idx_dpu].nr_qrys * (IsPointQuery<Query> ? 1 : 2)};
+            cold_loads[idx_dpu] = {idx_dpu, load_of(routed.cold[idx_dpu])};
         }
 
         tmp.idx_dpu = idx_dpu + 1;
@@ -2818,9 +2407,6 @@ inline void BPForest::incremental_repartition_worker_cold([[maybe_unused]] unsig
         assert(static_cast<size_t>(end_part - begin_part)
                == static_cast<size_t>(std::distance(list.begin(), list.end())));
 
-        // cold_endpoint_cnt counts original-query endpoints landing in this
-        // DPU's remaining cold subranges -- a different metric from
-        // routed.cold[d].nr_qrys (routed fragments after the partition split).
         uint32_t cold_endpoint_cnt = 0;
 
         {
@@ -2917,16 +2503,7 @@ inline void BPForest::incremental_repartition_worker_cold([[maybe_unused]] unsig
         }();
         const uint32_t hot_npairs = (base_npairs + param.balancing - 1) / param.balancing;
 
-        if (cold_endpoint_cnt <= cold_endpoint_cnt_goal) {
-            input_headers[idx_dpu].serialize.do_cold = false;
-            cold_npairs_list[idx_dpu] = 0;
-            list.clear();
-            cold_loads[idx_dpu] = {idx_dpu, cold_endpoint_cnt};
-
-            std::lock_guard lock{tmp.mutex};
-            idx_dpu = get_next_idx_dpu(lock);
-            continue;
-        }
+        assert(cold_endpoint_cnt > cold_endpoint_cnt_goal);
 
         std::lock_guard lock{tmp.mutex};
         uint32_t nhots_carved = 0;
@@ -2980,7 +2557,7 @@ inline void BPForest::incremental_repartition_worker_hot([[maybe_unused]] unsign
     const Query* const queries = tmp.queries;
     const QueryData<Query, Result>& routed = *tmp.routed;
 
-    const uint32_t hot_load = (param.more_hotness * nr_queries * (IsPointQuery<Query> ? 1 : 2) + nr_base_parts - 1) / nr_base_parts;
+    const uint32_t hot_load = dpu_share(total_load_of<Query>(nr_queries));
 
     const auto get_next_idx_dpu = [&](const std::lock_guard<std::mutex>& /* lock */) {
         dpu_id_t idx_dpu;
@@ -3045,76 +2622,23 @@ inline void BPForest::incremental_repartition_worker_hot([[maybe_unused]] unsign
             }
         }
 
-        const dpu_id_t nr_target_pieces = static_cast<dpu_id_t>(measured / hot_load);
-        if (nr_target_pieces < 2) {
-            hot_ranges[idx_dpu] = PairsRange{nullptr, nullptr};
-            std::lock_guard lock{tmp.mutex};
-            if (partitioning_log) {
-                *partitioning_log << "nosplit hot " << idx_dpu << " reason too_few_pieces load " << measured << '\n';
+        auto& pieces = hot_split_plans[idx_dpu];
+        const dpu_id_t emit_count = split_hot_range(hot_cpr, measured, std::max<dpu_id_t>(2, static_cast<dpu_id_t>(measured / hot_load)),
+            2 * hot_load, hot_max_key,
+            [&](PairsRange pr, KeyRange kr, uint32_t ld) {
+                pieces.push_back(NewHotRange{pr, kr, ld, hot_origin});
+            });
+        assert(emit_count >= 2);
+
+        std::lock_guard lock{tmp.mutex};
+        tmp.nr_new_pieces += emit_count - 1;
+        moved_query_sources[idx_dpu].hot = true;
+        if (partitioning_log) {
+            for (const auto& piece : pieces) {
+                *partitioning_log << "split hot " << idx_dpu << " load " << piece.load << '\n';
             }
-            idx_dpu = get_next_idx_dpu(lock);
-            continue;
         }
-
-        {
-            auto& pieces = hot_split_plans[idx_dpu];
-            uint32_t maxchunk_load = 0;
-            const dpu_id_t emit_count = split_hot_range_equal_load(hot_cpr, measured, nr_target_pieces, hot_max_key,
-                [&](PairsRange pr, KeyRange kr, uint32_t ld, uint32_t mcl) {
-                    pieces.push_back(NewHotRange{pr, kr, ld, hot_origin});
-                    maxchunk_load = mcl;
-                });
-            if (emit_count <= 1) {
-                // A single dominant chunk cannot be subdivided: keep the hot whole.
-                pieces.clear();
-                hot_ranges[idx_dpu] = PairsRange{nullptr, nullptr};
-                std::optional<HotCacheCandidate> cacheable;
-                if constexpr (IsPointQuery<Query> && !IsDeleteQuery<Query, Result>) {
-                    if (param.enable_hot_cache) {
-                        cacheable = find_hot_cache_candidate(hot_cpr, routed.hot[idx_dpu], idx_dpu);
-                    }
-                }
-                std::lock_guard lock{tmp.mutex};
-                hot_load_check[idx_dpu] = true;
-                if (cacheable && (hot_cache_state[idx_dpu] == HotCacheState::Empty || cacheable->pair.key != hot_cache[idx_dpu].key)) {
-                    drop_hot_cache_pair(idx_dpu, "replaced");
-                    hot_cache[idx_dpu] = cacheable->pair;
-                hot_cache_state[idx_dpu] = cacheable->has_value ? HotCacheState::Pair : HotCacheState::KeyOnly;
-                    newly_cached[idx_dpu] = true;
-                    if (partitioning_log) {
-                        *partitioning_log << "cache hot " << idx_dpu << " key " << cacheable->pair.key << " nqrys " << cacheable->nr_qrys << " load " << measured << '\n';
-                    }
-                } else {
-                    if (partitioning_log) {
-                        if (cacheable) {
-                            *partitioning_log << "cache keep " << idx_dpu << " key " << hot_cache[idx_dpu].key
-                                              << " served " << cacheable->nr_qrys << '\n';
-                        } else {
-                            const KVPair* const maxchunk = hot_cpr.PairsRange::begin()
-                                + (hot_cpr.nchunks() - 1) * KVPairsChunkSize;
-                            *partitioning_log << "nosplit hot " << idx_dpu << " reason no_cut_point load " << measured
-                                              << " maxchunk_load " << maxchunk_load
-                                              << " keyrange " << maxchunk->key << ' ' << hot_max_key << '\n';
-                        }
-                    }
-                }
-                idx_dpu = get_next_idx_dpu(lock);
-                continue;
-            }
-
-            std::lock_guard lock{tmp.mutex};
-
-            tmp.nr_new_pieces += emit_count - 1;
-            moved_query_sources[idx_dpu].hot = true;
-
-            if (partitioning_log) {
-                for (const auto& piece : pieces) {
-                    *partitioning_log << "split hot " << idx_dpu << " load " << piece.load << '\n';
-                }
-            }
-
-            idx_dpu = get_next_idx_dpu(lock);
-        }
+        idx_dpu = get_next_idx_dpu(lock);
     }
 }
 
@@ -3219,7 +2743,6 @@ inline void BPForest::print_params(std::ostream& ostr) const
             "param.enable_dynamic_repartition: " << param.enable_dynamic_repartition << "\n"
             "param.enable_incremental: " << param.enable_incremental << "\n"
             "param.enable_hot_split: " << param.enable_hot_split << "\n"
-            "param.enable_hot_cache: " << param.enable_hot_cache << "\n"
             "param.enable_hot_early_stop: " << param.enable_hot_early_stop << "\n"
             "param.nr_host_threads: " << param.nr_host_threads << "\n";
     print_overload_threshold_spec(ostr, param.overload_threshold_spec);

@@ -128,8 +128,8 @@ See `docs/pairs-range.md` for details. Only their roles in rebalancing are liste
 - `BPForest::parts` — the partition table in key order. This is the output of rebalancing itself
 - `NewHotRange = {PairsRange, KeyRange, load, origin}` — the slot for an extracted hot range. `origin` is the base partition it was carved from, needed to rebuild `parts`
 - `LinkedList<ChunkedPairsRange>` — the set of cold ranges of each DPU. The splitting caused by hot extraction is handled by erase/insert (iterators stay stable)
-- `BPForest::new_hots` — a **fixed-size buffer** `ExtendableBuffer<NewHotRange>{nr_base_parts + 1}` (§3). The +1 is for the extra piece that `carve_new_hots` merges away
-- `BPForest::kept_hot` / `BPForest::hot_split_plans` — intermediate data of hot partition split (§6.2). Used to pass piece[0], which stays on the source DPU of the split, and pieces[1..], which are relocated
+- `BPForest::new_hots` — a **fixed-size buffer** `ExtendableBuffer<NewHotRange>{nr_base_parts}` (§3)
+- `BPForest::hot_split_plans` — the pieces of each hot partition split (§6.2): piece[0] stays on the source DPU of the split, and pieces[1..] are relocated
 
 ---
 
@@ -236,23 +236,8 @@ The `hot_hook` of both workers passes the selected block to `carve_new_hots`. It
 the block into one or more hot partitions (`NewHotRange`), writes them to `new_hots`,
 and returns their count. When `param.enable_hot_split` is set and the block's load exceeds the
 hot split goal (`hot_load_goal()`; the `hot_cnt_goal` of §6 Phase 1 computed in units of endpoints),
-it divides the block into `load / hot_load` pieces with `split_hot_range_equal_load` (§6.2). If the
+it divides the block into at most `load / hot_load` pieces with `split_hot_range` (§6.2). If the
 number of pieces exceeds the remaining capacity of `new_hots` (§3), it writes nothing and returns 0.
-
-### Hot ranges still too heavy after splitting (`relieve_overloaded_hots`)
-
-After the new hot ranges are assigned to DPUs and the queries are re-routed, for each hot range placed
-by this rebalancing (those carved from cold data, pieces[1..] of hot splits, and piece[0] kept on
-the split source) whose routed query count `routed.hot[dpu].nr_qrys` exceeds `hot_cnt_goal`,
-the following are tried in order (when `param.enable_hot_split` is set; the processing of one hot
-range is `relieve_overloaded_hot`). This is the same condition under which, if the hot range is
-larger than one chunk, it becomes a hot split target (`do_hot`; §6 Phase 1) in the next batch.
-
-1. **Adoption into the host-side cache** ("Adoption" in docs/host_hot_cache.md): subtract the
-   estimated count of the adopted keys from the query count
-2. **`hot_split_failed`**: if it still exceeds `hot_cnt_goal`, set `hot_split_failed` of that DPU
-
-If at least one pair was put into the cache, the queries are routed once more.
 
 ---
 
@@ -272,20 +257,18 @@ shared counters (`idx_base` / `cold_count` / `hot_count`) of `TmpDataForFullRepa
 
 `full_repartition` itself:
 
-1. Discard the `hot_cache` of all DPUs ("Eviction" in docs/host_hot_cache.md) and drop `kept_hot`
-2. Pull the KV pairs from all DPUs with `retrieve_all_data(data_buf)`
-3. Divide `data_buf` equally into `nr_base_parts`, put each base partition into
+1. Pull the KV pairs from all DPUs with `retrieve_all_data(data_buf)`
+2. Divide `data_buf` equally into `nr_base_parts`, put each base partition into
    `chunked_cold_ranges[]`, and rebuild `parts` from the base partitions only
-4. `rebuild_part_indices()` → `route_queries()` to re-route to the new partitions
-5. **find_hot stage**: `parallel_run(&full_repartition_worker)` (below)
-6. Only when `hot_count > 0`, assign `new_hots[0..hot_count)` to lightly loaded
+3. `rebuild_part_indices()` → `route_queries()` to re-route to the new partitions
+4. **find_hot stage**: `parallel_run(&full_repartition_worker)` (below)
+5. Only when `hot_count > 0`, assign `new_hots[0..hot_count)` to lightly loaded
    DPUs:
    - `partial_sort` the first `hot_count` of `cold_loads` in ascending load order
    - sort `new_hots` in descending load order
    - pair the least loaded DPUs with the most loaded hot ranges, and record this in `hot_entries[]`
    - `rebuild_parts()` → `route_queries()` to re-route to the updated partitions
-   - `relieve_overloaded_hots` (§4)
-7. Rebuild the DPU-side trees with `initialize_in_dpu(...)`
+6. Rebuild the DPU-side trees with `initialize_in_dpu(...)`
 
 `full_repartition_worker` (each thread takes one base at a time with
 `get_next_idx_base`):
@@ -320,12 +303,17 @@ a trigger fires while `param.enable_incremental == false`.
 
 1. **Phase 1: trigger decision and selection of serialize targets**
    - There are two goals:
-     - `cold_cnt_goal` — the same coefficient as `cold_endpoint_cnt_goal` of §1.3, but
-       for the count of routed fragments (no `W` factor)
-     - `hot_cnt_goal = hot_load_goal(nr_queries)` = `ceil(more_hotness * 2 * nr_queries / P)` —
-       the lower bound for hot split. The coefficient is fixed at 2 regardless of the query type
+     - `cold_cnt_goal = cold_load_goal(total_load)` — the same as `cold_endpoint_cnt_goal` of §1.3
+     - `hot_cnt_goal = hot_load_goal(total_load)` = `ceil(more_hotness * 2 * total_load / P)` —
+       the lower bound for hot split
+
+     where `total_load` is `nr_queries` for point queries and `2 * nr_queries` for range queries.
+     A DPU's cold and hot ranges are weighed in the same unit (`load_of`): their routed queries for
+     point queries, and the begins and ends of the routed queries that fall in them for range queries,
+     counted while routing (`QueryDataPerRange::load`). Range queries passing through a range
+     without an endpoint in it are not counted: a split cannot share them out
    - The threshold is derived by
-     `overload_threshold.threshold_for(nr_queries, goal, family)`
+     `overload_threshold.threshold_for(total_load, goal, family)`
      (`util/inc/overload_threshold.hpp`). `OverloadThresholdSpec` is either
      `HighWatermarkRatio{r}` (threshold = goal × r; CLI `--high-watermark`) or
      `FalsePositiveRate` (Bernstein threshold, CLI `--fp-rate`). The default of the
@@ -339,10 +327,9 @@ a trigger fires while `param.enable_incremental == false`.
      selected by exceeding the goal (`do_cold` / `do_hot`). Since this condition is looser than
      the trigger, once rebalancing starts, DPUs that merely exceed the goal are processed together
    - Conditions on the hot side: `trigger_hot` = `param.enable_hot_split` ∧ the hot range is larger
-     than one chunk ∧ `!hot_split_failed[dpu]` ∧ `nr_qrys > hot_cnt_threshold`.
-     `do_hot` is the same, with the threshold replaced by the goal and without checking `hot_split_failed`.
-     That is, a hot range with `hot_split_failed` (§4, §6.2) set does not start rebalancing by itself,
-     but is re-examined in a batch in which another DPU starts it
+     than one chunk ∧ its load `> hot_cnt_threshold`. `do_hot` is the same, with the
+     threshold replaced by the goal. A hot range of a single chunk cannot be split and neither starts
+     rebalancing nor is serialized
    - A `do_cold` DPU scans its own cold partitions with `cut_points_of_cold_tree()`,
      records their boundaries in `incision_keys[]` and the key range of each partition in
      `cold_key_ranges[]`, and sets `TASK_SERIALIZE`.
@@ -362,19 +349,21 @@ a trigger fires while `param.enable_incremental == false`.
      (§6.1). Check #1 of §3 right after it
    - **hot pass**: `parallel_run(&incremental_repartition_worker_hot)`
      (§6.2). Check #2 of §3 right after it. The hot pass does not touch `new_hots`
-4. **Finalize hot split plans**: for DPUs whose `hot_split_plans[idx_dpu]` is non-empty,
-   reserve piece[0] to stay in `kept_hot[idx_dpu]` and push pieces[1..] to
-   `new_hots[hot_count++]`
-5. If `hot_count == 0`, return `Balanced::Yes`
-6. Assign `new_hots` to lightly loaded DPUs. DPUs that already have a hot range (including DPUs
+4. **Finalize hot split plans**: push pieces[1..] of every `hot_split_plans[idx_dpu]` to
+   `new_hots[hot_count++]`; piece[0] stays on `idx_dpu`
+5. Assign `new_hots` to lightly loaded DPUs. DPUs that already have a hot range (including DPUs
    that split and keep piece[0]) are excluded from the candidates before `partial_sort`. After assignment, kept piece[0] is
    reinserted into its original DPU. That DPU already holds the leftmost data, so the hot tree
    can be rebuilt without data movement
-7. Collect the unchanged hot ranges, the kept piece[0]s, and the newly assigned hot ranges in
+6. Collect the unchanged hot ranges, the kept piece[0]s, and the newly assigned hot ranges in
    `hot_entries[]`, sort them in key order, and rebuild `parts` with `rebuild_parts()`. Set each DPU's
    `input_header` for `TASK_MOVE_HOT`
-8. Send the updated partitions to the DPUs and execute
-9. Re-route with `route_queries()`, and after `relieve_overloaded_hots` (§4), return `Balanced::Yes`
+7. Send the updated partitions to the DPUs and execute
+8. Re-route with `route_queries()` and return `Balanced::Yes`
+
+Once a trigger fires, some DPU is over a goal and so a `do_cold` or `do_hot` target. A `do_hot` DPU is
+always split into 2 or more pieces (§6.2), and a `do_cold` DPU always has a hot range carved out (its
+cold pass counts the same load as Phase 1), so `hot_count` is positive by step 5 (asserted).
 
 ### 6.1 cold pass (`incremental_repartition_worker_cold`)
 
@@ -387,10 +376,10 @@ DPU:
   estimation" at the end of §1.3. Attribution to remaining cold subranges and `orig_idx` dedup
 - `hot_npairs` follows the formula of §1.3 (`base_npairs` = current number of cold pairs + the number
   of pairs of the existing hot ranges originating from that base)
-- If `cold_endpoint_cnt <= cold_endpoint_cnt_goal`, clear `do_cold` and leave the cold data
-  as is (the only direction in which the endpoint-unit decision overrides the fragment-unit decision of Phase 1; §1.3).
-  This does not happen for point queries, where the two units coincide. If the DPU is also `do_hot`, it
-  remains a target of the hot pass (§6.2) (test: `bpforest/test/hot_pass_targets.cpp`)
+- `cold_endpoint_cnt` is the load Phase 1 weighed the DPU's cold ranges by, so it exceeds
+  `cold_endpoint_cnt_goal` (asserted). A DPU whose cold ranges only range queries pass through is not
+  a `do_cold` target, but it is one of the hot pass (§6.2) if its hot range is overloaded (test:
+  `bpforest/test/hot_pass_targets.cpp`)
 - **Hot selection** (under the mutex): same flow as the full side (§5)
 - Update `cold_npairs_list[idx_dpu]` and `cold_loads[idx_dpu]`
 
@@ -402,15 +391,16 @@ hot partition into several pieces and redistributes them**. Targets are the `do_
 - Load estimation on the retrieved hot pair sequence (`hot_ranges[idx_dpu]`).
   It is a single contiguous range, so the dedup of the cold pass is unnecessary. For range queries,
   only endpoints within `[hot_begin_key, hot_max_key]` are counted
-- The number of pieces is `nr_target_pieces = measured / hot_load`. If it is less than 2, no split
-  is done: `hot_ranges[idx_dpu]` is set back to null and the hot range is kept (the DPU-side
-  hot tree is left as is)
-- `split_hot_range_equal_load` (`bpforest/inc/split_hot_range.hpp`) cuts at
-  chunk granularity into pieces of nearly equal load (`ceil(measured / nr_target_pieces)`
-  each). The number emitted is one more than the target if load-free chunks remain after the last cut,
-  and fewer than the target if there is a single huge chunk that cannot be subdivided. If it is 1,
-  the split is abandoned and the hot range is kept, "Adoption" in docs/host_hot_cache.md is tried, and if
-  nothing is adopted, `hot_split_failed` is set
+- The number of pieces is at most `max(2, measured / hot_load)`. Phase 1 takes a hot range only if it is
+  more than one chunk and its load exceeds `hot_cnt_goal` (about `2 * hot_load`), which `measured`
+  counts the same way, so the split always makes progress
+- `split_hot_range` (`bpforest/inc/split_hot_range.hpp`) cuts at chunk granularity from the
+  left: before a chunk that would bring the piece to `2 * hot_load` or more, and after a chunk that
+  brings it to `ceil(measured / max_pieces)` or more; once `max_pieces - 1` pieces are cut, the rest is
+  the last piece, and if no cut was made, the last chunk goes alone. It emits 2 or more pieces, each but
+  the last a single chunk or lighter than `2 * hot_load`, and the last lighter than its target plus the
+  heaviest chunk. Under the same queries, only the last piece can be split again, so resharding stops
+  (test: `bpforest/test/split_hot_range.cpp`)
 - The pieces are recorded in `hot_split_plans[idx_dpu]`, and `emit_count - 1` is added to
   `nr_new_pieces`
 
@@ -427,8 +417,7 @@ BPForest::batch_get(nr_queries, keys, results)
   │    │    │           └─ Balanced::No if it does not fit in new_hots
   │    │    ├─ assign new_hots to lightly loaded DPUs (partial_sort), reinsert kept piece[0]
   │    │    ├─ send TASK_MOVE_HOT → build trees on the DPU side
-  │    │    ├─ re-route with route_queries()
-  │    │    └─ relieve_overloaded_hots() (route_queries() once more if anything was adopted)
+  │    │    └─ re-route with route_queries()
   │    └─ full_repartition(...) if Balanced::No
   ├─ execute_in_dpus()                         // query execution
   └─ postprocess_of_get()                      // result collection

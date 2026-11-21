@@ -1,5 +1,8 @@
 # Host-side cache
 
+> **Removed.** B+-Forest no longer has this mechanism. This document records its design as it was; the code,
+> option, and test it names no longer exist.
+
 A mechanism that copies a KV pair to the host and serves most point queries on that key at the host (all gets;
 all inserts, deletes, and preds except one per routing thread), used when the load of a hot partition is
 concentrated on that one pair and the hot split fails, and when a hot partition just placed exceeds the goal.

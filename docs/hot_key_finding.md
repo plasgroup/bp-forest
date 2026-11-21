@@ -1,5 +1,7 @@
 # A sequential randomized algorithm for an $\varepsilon$-approximate mode of an array with some values removed
 
+> **Removed with the host-side cache** (docs/host_hot_cache.md), its only user. This document records its design.
+
 ## 0. Problem and guarantee
 
 - Let $\bar a$ be the original array and $\bar n$ its length. The array $a$ (length $n$) is $\bar a$ with all occurrences of some value $v_0$ removed.

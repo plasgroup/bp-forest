@@ -1,8 +1,7 @@
-// Exercises the case where the cold pass of an incremental repartition
-// finds a DPU's cold tree not overloaded after all (its range queries only
-// span it, with no endpoint inside) while the hot tree of the same DPU is:
-// the hot pass has to take that DPU up all the same
-// (docs/rebalancing-algorithm.md §6.1).
+// Exercises the case where an incremental repartition finds a DPU's cold
+// tree not overloaded (its range queries only span it, with no endpoint
+// inside) while the hot tree of the same DPU is: the hot pass has to take that
+// DPU up all the same (docs/rebalancing-algorithm.md §6.1).
 //
 //   hot_pass_targets_test_<target> [nr_pairs] [batch_size] [part_log_out]
 
@@ -59,19 +58,16 @@ int main(int argc, char* argv[])
     const std::ostringstream& log_ref = *log;
     partitioning_log = std::move(log);
 
-    // Without the host cache, the storm keeps overloading the hot tree.  With
-    // the balancing factor, the hot range carved is a quarter of the base
+    // With the balancing factor, the hot range carved is a quarter of the base
     // partition, so that the host keeps a cold tree.
     BPForest::Param param;
-    param.enable_hot_cache = false;
     param.balancing = 4;
     BPForest forest(pairs.data(), nr_pairs, param);
     const size_t nr_dpus = forest.get_nr_pairs().size();
-    // The key sits in the last chunk of the second block (see
-    // find_relatively_hot_ranges) of a base partition: the storm's load then
-    // gives the split of that block no cut point, so the whole block, which
-    // spans several chunks, becomes the hot range, and one the hot pass may
-    // split.
+    // A light get storm spread over the second block (see
+    // find_relatively_hot_ranges) of a base partition carves the block into
+    // hot ranges of several chunks each, the one around the key, in the middle
+    // of the block, among them: one the hot pass may split.
     const size_t base_first = nr_pairs * (nr_dpus / 2) / nr_dpus, base_npairs = nr_pairs * (nr_dpus / 2 + 1) / nr_dpus - base_first,
                  hot_npairs = (base_npairs + param.balancing - 1) / param.balancing;
     size_t block_begin = base_first, block_end = base_first, last_chunk_begin = base_first;
@@ -83,19 +79,20 @@ int main(int argc, char* argv[])
             npairs += block_end - last_chunk_begin;
         }
     }
-    const key_uint64_t hot_key = pairs[(last_chunk_begin + block_end) / 2].key;
-    const uint32_t storm = batch_size * 2 / 5;
+    const size_t mid_chunk_begin = block_begin + (last_chunk_begin - block_begin) / KVPairsChunkSize / 2 * KVPairsChunkSize;
+    const key_uint64_t hot_key = pairs[mid_chunk_begin + KVPairsChunkSize / 2].key;
+    const uint32_t storm = batch_size * 2 / 5, spread_storm = batch_size / 10;
     if (last_chunk_begin < block_begin + KVPairsChunkSize || storm <= (2 * batch_size + nr_dpus - 1) / nr_dpus) {
         std::cerr << "the second block of a base partition has to span at least 2 chunks, and the storm has to exceed 2 * batch / DPUs: use more pairs or fewer DPUs" << std::endl;
         return 2;
     }
 
-    // 1. A get storm carves a hot range around the key.
+    // 1. A get storm over the block carves a hot range around the key.
     std::vector<key_uint64_t> keys(batch_size);
     std::vector<value_int64_t> values(batch_size);
     for (unsigned round = 0; round < 2; round++) {
         for (uint32_t i = 0; i < batch_size; i++) {
-            keys[i] = rng() % batch_size < storm ? hot_key : random_initial_key();
+            keys[i] = rng() % batch_size < spread_storm ? pairs[block_begin + rng() % (block_end - block_begin)].key : random_initial_key();
         }
         forest.batch_get(batch_size, keys.data(), values.data());
     }
