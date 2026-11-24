@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 // Bernstein closed-form overload threshold.
 //
@@ -14,8 +15,11 @@
 //
 // For a target false-positive rate fp_rate split across `family` tests by
 // Bonferroni, each test gets budget q = fp_rate / family, i.e.
-// L = ln(family / fp_rate).  `family` is passed per call (it may vary), so
-// NoiseParams retains only `fp_rate` and recomputes L every call.
+// L = ln(family / fp_rate).  The rate may instead be given as tau, with
+// fp_rate = exp(-tau^2/2), so L = ln(family) + tau^2/2: the margin then grows
+// about linearly in tau, and L reaches beyond the rates a double can hold.
+// `family` is passed per call (it may vary), so NoiseParams retains only the
+// rate and recomputes L every call.
 //
 // Bernstein's inequality with M = 1-p (tight for centered Bernoulli when
 // p < 1/2) gives
@@ -26,7 +30,8 @@
 // overload.  The "-1" for a "count > threshold" fire rule and any
 // saturation/clamping are left to the caller.
 struct NoiseParams {
-    double fp_rate;  // retained; L = ln(family / fp_rate) computed per call
+    double fp_rate;             // used unless tau is set
+    std::optional<double> tau;  // fp_rate = exp(-tau^2/2)
 
     static NoiseParams compute(double fp_rate)
     {
@@ -34,10 +39,19 @@ struct NoiseParams {
         np.fp_rate = fp_rate;
         return np;
     }
+    static NoiseParams from_tau(double tau)
+    {
+        NoiseParams np;
+        np.tau = tau;
+        return np;
+    }
 
     // Bonferroni-corrected log budget for the given per-batch test count.
     double L_for(unsigned family) const
     {
+        if (tau) {
+            return std::log(static_cast<double>(family)) + *tau * *tau / 2.0;
+        }
         return std::log(static_cast<double>(family) / fp_rate);
     }
 

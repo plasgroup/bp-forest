@@ -21,13 +21,17 @@
 //   HighWatermarkRatio : threshold = goal * value.
 //   FalsePositiveRate  : target per-batch false-positive rate; the threshold
 //                        is the Bernstein closed form in NoiseParams.
+//   Tau                : the same, with the rate exp(-tau^2/2).
 struct HighWatermarkRatio {
     double value;
 };
 struct FalsePositiveRate {
     double value;
 };
-using OverloadThresholdSpec = std::variant<HighWatermarkRatio, FalsePositiveRate>;
+struct Tau {
+    double value;
+};
+using OverloadThresholdSpec = std::variant<HighWatermarkRatio, FalsePositiveRate, Tau>;
 
 struct OverloadThreshold {
     std::variant<HighWatermarkRatio, NoiseParams> policy;
@@ -38,6 +42,9 @@ struct OverloadThreshold {
                   [](const HighWatermarkRatio& r) -> std::variant<HighWatermarkRatio, NoiseParams> { return r; },
                   [&](const FalsePositiveRate& fpr) -> std::variant<HighWatermarkRatio, NoiseParams> {
                       return NoiseParams::compute(fpr.value);
+                  },
+                  [&](const Tau& tau) -> std::variant<HighWatermarkRatio, NoiseParams> {
+                      return NoiseParams::from_tau(tau.value);
                   }),
               spec))
     {
@@ -83,27 +90,33 @@ inline void print_overload_threshold_spec(std::ostream& ostr, const OverloadThre
     std::visit(
         overload(
             [&](const HighWatermarkRatio& r) { ostr << "overload_threshold.high_watermark: " << r.value << "\n"; },
-            [&](const FalsePositiveRate& fpr) { ostr << "overload_threshold.fp_rate: " << fpr.value << "\n"; }),
+            [&](const FalsePositiveRate& fpr) { ostr << "overload_threshold.fp_rate: " << fpr.value << "\n"; },
+            [&](const Tau& tau) { ostr << "overload_threshold.tau: " << tau.value << "\n"; }),
         spec);
 }
 
-// Register --high-watermark and --fp-rate on a cmdline::parser-like object.
+// Register --high-watermark, --fp-rate, and --tau on a cmdline::parser-like object.
 // Callers decide the default when neither is set (see parse_overload_threshold_spec).
 template <class Parser>
 inline void add_overload_threshold_options(Parser& a)
 {
     a.template add<std::optional<double>>(
         "high-watermark", 0,
-        "overload threshold = per-DPU goal * r. Mutually exclusive with --fp-rate (default: --fp-rate 0.001).",
+        "overload threshold = per-DPU goal * r. Mutually exclusive with --fp-rate and --tau (default: --fp-rate 0.001).",
         false);
     a.template add<std::optional<double>>(
         "fp-rate", 0,
         "target per-batch false-positive rate for overload detection: the probability of "
-        "firing rebalance when the load is actually balanced. Mutually exclusive with --high-watermark.",
+        "firing rebalance when the load is actually balanced. Mutually exclusive with --high-watermark and --tau.",
+        false);
+    a.template add<std::optional<double>>(
+        "tau", 0,
+        "the false-positive rate as exp(-tau^2/2): the threshold lies about tau standard deviations of a "
+        "balanced load above the goal. Mutually exclusive with --high-watermark and --fp-rate.",
         false);
 }
 
-// Parse --high-watermark / --fp-rate with mutual-exclusion and range
+// Parse --high-watermark / --fp-rate / --tau with mutual-exclusion and range
 // validation.  Returns std::nullopt if neither flag is set so the caller can
 // apply its own default.
 template <class Parser>
@@ -111,8 +124,9 @@ inline std::optional<OverloadThresholdSpec> parse_overload_threshold_spec(Parser
 {
     const auto hwm = a.template get<std::optional<double>>("high-watermark");
     const auto fpr = a.template get<std::optional<double>>("fp-rate");
-    if (hwm && fpr) {
-        std::cerr << "must not set both --high-watermark and --fp-rate" << std::endl;
+    const auto tau = a.template get<std::optional<double>>("tau");
+    if (!!hwm + !!fpr + !!tau > 1) {
+        std::cerr << "must not set more than one of --high-watermark, --fp-rate, and --tau" << std::endl;
         std::exit(1);
     }
     if (hwm) {
@@ -128,6 +142,13 @@ inline std::optional<OverloadThresholdSpec> parse_overload_threshold_spec(Parser
             std::exit(1);
         }
         return OverloadThresholdSpec{FalsePositiveRate{*fpr}};
+    }
+    if (tau) {
+        if (!(*tau >= 0.0)) {
+            std::cerr << "--tau must be >= 0" << std::endl;
+            std::exit(1);
+        }
+        return OverloadThresholdSpec{Tau{*tau}};
     }
     return std::nullopt;
 }

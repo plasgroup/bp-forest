@@ -315,8 +315,10 @@ a trigger fires while `param.enable_incremental == false`.
    - The threshold is derived by
      `overload_threshold.threshold_for(total_load, goal, family)`
      (`util/inc/overload_threshold.hpp`). `OverloadThresholdSpec` is either
-     `HighWatermarkRatio{r}` (threshold = goal × r; CLI `--high-watermark`) or
-     `FalsePositiveRate` (Bernstein threshold, CLI `--fp-rate`). The default of the
+     `HighWatermarkRatio{r}` (threshold = goal × r; CLI `--high-watermark`),
+     `FalsePositiveRate` (Bernstein threshold, CLI `--fp-rate`), or `Tau{τ}` (the Bernstein
+     threshold at the rate exp(−τ²/2), with L = ln(family) + τ²/2 computed directly, so
+     that rates below the smallest double can be given; CLI `--tau`). The default of the
      library's `BPForest::Param` is `HighWatermarkRatio` with r=1.05; the command-line
      drivers (`host_app`, `resp_server`) default to `--fp-rate 0.001`. Only the latter
      receives a Bonferroni correction with
