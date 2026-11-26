@@ -26,7 +26,7 @@ static const NodeLink NODELINK_NULLPTR = {NODE_NULLPTR, UINT_MAX&((1u << CEIL_LO
 #define MAX_NR_CHILDREN (SIZEOF_NODE / 12 / 2 * 2)
 #define MIN_NR_CHILDREN ((MAX_NR_CHILDREN + 1) / 2)
 #else
-#define MAX_NR_CHILDREN ((SIZEOF_NODE + 8) / 12 / 2 * 2)
+#define MAX_NR_CHILDREN ((SIZEOF_NODE + 8) / 12)
 #define MIN_NR_CHILDREN ((MAX_NR_CHILDREN + 1) / 2)
 #endif
 
