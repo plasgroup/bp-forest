@@ -157,15 +157,41 @@ public:
 };
 
 
+struct StepSchedule {
+private:
+    size_t interval;
+    std::vector<size_t> step_begins;
+
+public:
+    StepSchedule(size_t interval, size_t jitter, uint64_t jitter_seed, size_t nr_queries) : interval{interval}
+    {
+        assert(interval > 0);
+        assert(jitter < interval);
+        if (jitter != 0) {
+            xoshiro256pp g{jitter_seed};
+            for (size_t begin = 0; begin < nr_queries; begin += interval - jitter + g() % (2 * jitter + 1)) {
+                step_begins.push_back(begin);
+            }
+        }
+    }
+
+    size_t step_of(size_t idx_query) const
+    {
+        return step_begins.empty()
+                   ? idx_query / interval
+                   : static_cast<size_t>(std::upper_bound(step_begins.cbegin(), step_begins.cend(), idx_query) - step_begins.cbegin()) - 1;
+    }
+};
+
+
 template <class UIntType>
 struct DriftingDoubleZipfDistribution {
     using result_type = UIntType;
 
 private:
     const int64_t peak0, step, lo, hi;
-    const size_t interval;
+    const StepSchedule schedule;
     std::vector<DoubleZipfDistribution<UIntType>> dists;
-    std::vector<size_t> step_begins;
 
     constexpr int64_t fold(int64_t pos) const
     {
@@ -182,33 +208,21 @@ private:
 
 public:
     DriftingDoubleZipfDistribution(size_t nr_elems, size_t peak_pos, double skew,
-        int64_t step, size_t interval, int64_t lo, int64_t hi,
-        size_t jitter, uint64_t jitter_seed, size_t nr_queries)
-        : peak0{static_cast<int64_t>(peak_pos)}, step{step}, lo{lo}, hi{hi}, interval{interval}
+        int64_t step, int64_t lo, int64_t hi, const StepSchedule& schedule)
+        : peak0{static_cast<int64_t>(peak_pos)}, step{step}, lo{lo}, hi{hi}, schedule{schedule}
     {
         assert(0 <= lo && lo <= hi && hi < static_cast<int64_t>(nr_elems));
         assert(lo <= peak0 && peak0 <= hi);
-        assert(interval > 0);
-        assert(jitter < interval);
         dists.reserve(static_cast<size_t>(hi - lo + 1));
         for (int64_t pos = lo; pos <= hi; pos++) {
             dists.emplace_back(nr_elems, static_cast<size_t>(pos), skew);
-        }
-        if (jitter != 0) {
-            xoshiro256pp g{jitter_seed};
-            for (size_t begin = 0; begin < nr_queries; begin += interval - jitter + g() % (2 * jitter + 1)) {
-                step_begins.push_back(begin);
-            }
         }
     }
 
     template <class URBG>
     result_type operator()(URBG& g, size_t idx_query)
     {
-        const size_t idx_step = step_begins.empty()
-                                    ? idx_query / interval
-                                    : static_cast<size_t>(std::upper_bound(step_begins.cbegin(), step_begins.cend(), idx_query) - step_begins.cbegin()) - 1;
-        const int64_t pos = fold(peak0 + step * static_cast<int64_t>(idx_step));
+        const int64_t pos = fold(peak0 + step * static_cast<int64_t>(schedule.step_of(idx_query)));
         return dists[static_cast<size_t>(pos - lo)](g);
     }
 };
@@ -344,6 +358,8 @@ struct CMDOpt {
     double zipf_skewness;
     std::optional<uint64_t> zipf_peak;
     int64_t peak_drift_step;
+    uint64_t shift_step;
+    double shift_rate;
     size_t peak_drift_interval;
     size_t peak_drift_jitter;
     RandSeedType peak_drift_jitter_seed;
@@ -366,6 +382,8 @@ struct CMDOpt {
         parser.add<uint64_t>("zipf_nr_cands", 'c', "size of candidates of the zipfian dist.", false, 2500);
         parser.add<std::optional<uint64_t>>("zipf_peak", 'p', "shift peak of zipf distribution", false);
         parser.add<int64_t>("peak_drift_step", 0, "num of slices the peak of zipf distribution moves at each drift step (0 keeps it at zipf_peak; may be negative)", false, 0);
+        parser.add<uint64_t>("shift_step", 0, "num of pairs, in key order, the whole query distribution rotates by at each drift step (0 keeps it fixed; get, pred, and delete only; excludes peak_drift_step)", false, 0);
+        parser.add<std::string>("shift_rate", 0, "rotate the whole query distribution, in key order, by floor(this * i) pairs at the i-th query (0 keeps it fixed; get, pred, and delete only; excludes peak_drift_step and shift_step)", false, "0");
         parser.add<size_t>("peak_drift_interval", 0, "num of queries between two drift steps", false, 0);
         parser.add<size_t>("peak_drift_jitter", 0, "draw the num of queries between two drift steps uniformly from peak_drift_interval +/- this (0 keeps it fixed)", false, 0);
         parser.add<std::optional<RandSeedType>>("peak_drift_jitter_seed", 0, "seed for drawing the drift steps' jitter (default: rand_seed)", false);
@@ -388,6 +406,9 @@ struct CMDOpt {
         zipf_nr_cands = parser.get<uint64_t>("zipf_nr_cands");
         zipf_peak = parser.get<std::optional<uint64_t>>("zipf_peak");
         peak_drift_step = parser.get<int64_t>("peak_drift_step");
+        shift_step = parser.get<uint64_t>("shift_step");
+        const std::string shift_rate_str = parser.get<std::string>("shift_rate");
+        shift_rate = std::stod(shift_rate_str);
         peak_drift_interval = parser.get<size_t>("peak_drift_interval");
         peak_drift_jitter = parser.get<size_t>("peak_drift_jitter");
         const auto peak_drift_jitter_seed_opt = parser.get<std::optional<RandSeedType>>("peak_drift_jitter_seed");
@@ -406,9 +427,43 @@ struct CMDOpt {
             throw cmdline::cmdline_error{""};
         }
 
-        if (peak_drift_step == 0) {
+        if ((peak_drift_step != 0) + (shift_step != 0) + (shift_rate != 0.0) > 1) {
+            std::cerr << "peak_drift_step, shift_step, and shift_rate are mutually exclusive" << std::endl;
+            throw cmdline::cmdline_error{""};
+        }
+        if (shift_rate != 0.0) {
+            if (shift_rate < 0.0) {
+                std::cerr << "shift_rate must not be negative" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+            if (ops != "get" && ops != "pred" && ops != "delete") {
+                std::cerr << "shift_rate needs get, pred, or delete" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
             if (peak_drift_interval != 0 || peak_drift_jitter != 0 || peak_drift_jitter_seed_opt || peak_drift_range_opt) {
-                std::cerr << "peak_drift_interval, peak_drift_jitter, peak_drift_jitter_seed, and peak_drift_range need a non-zero peak_drift_step" << std::endl;
+                std::cerr << "shift_rate takes no peak_drift_interval, peak_drift_jitter, peak_drift_jitter_seed, or peak_drift_range" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+        } else if (shift_step != 0) {
+            if (ops != "get" && ops != "pred" && ops != "delete") {
+                std::cerr << "shift_step needs get, pred, or delete" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+            if (peak_drift_interval == 0) {
+                std::cerr << "shift_step needs a non-zero peak_drift_interval" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+            if (peak_drift_jitter >= peak_drift_interval) {
+                std::cerr << "peak_drift_jitter must be smaller than peak_drift_interval" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+            if (peak_drift_range_opt) {
+                std::cerr << "peak_drift_range needs peak_drift_step" << std::endl;
+                throw cmdline::cmdline_error{""};
+            }
+        } else if (peak_drift_step == 0) {
+            if (peak_drift_interval != 0 || peak_drift_jitter != 0 || peak_drift_jitter_seed_opt || peak_drift_range_opt) {
+                std::cerr << "peak_drift_interval, peak_drift_jitter, peak_drift_jitter_seed, and peak_drift_range need a non-zero peak_drift_step or shift_step" << std::endl;
                 throw cmdline::cmdline_error{""};
             }
         } else {
@@ -472,6 +527,15 @@ struct CMDOpt {
             }
             ostr_queries << "_in" << peak_drift_range[0] << "_" << peak_drift_range[1];
         }
+        if (shift_rate != 0.0) {
+            ostr_queries << "_rate" << shift_rate_str;
+        }
+        if (shift_step != 0) {
+            ostr_queries << "_shift" << shift_step << "x" << peak_drift_interval;
+            if (peak_drift_jitter != 0) {
+                ostr_queries << "pm" << peak_drift_jitter << "_seed" << peak_drift_jitter_seed;
+            }
+        }
         if (amp_range) {
             ostr_queries << "_amp" << amp_ratio_str << "_in" << (*amp_range)[0] << "_" << (*amp_range)[1];
         }
@@ -508,9 +572,8 @@ void create_slice_dict(const CMDOpt& opt, Func&& func)
     if (opt.zipf_peak && opt.peak_drift_step != 0) {
         DriftingDoubleZipfDistribution<size_t> drifting_dist{
             opt.zipf_nr_cands, *opt.zipf_peak, opt.zipf_skewness,
-            opt.peak_drift_step, opt.peak_drift_interval,
-            opt.peak_drift_range[0], opt.peak_drift_range[1],
-            opt.peak_drift_jitter, opt.peak_drift_jitter_seed, opt.nqueries};
+            opt.peak_drift_step, opt.peak_drift_range[0], opt.peak_drift_range[1],
+            StepSchedule{opt.peak_drift_interval, opt.peak_drift_jitter, opt.peak_drift_jitter_seed, opt.nqueries}};
         std::forward<Func>(func)(drifting_dist);
     } else if (opt.zipf_peak) {
         DoubleZipfDistribution<size_t> double_zipf_dist{opt.zipf_nr_cands, *opt.zipf_peak, opt.zipf_skewness};
@@ -568,6 +631,9 @@ private:
           pimtree_op_tag{opt.pimtree_op_tag},
           scan_width{opt.scan_width},
           zipf_nr_cands{opt.zipf_nr_cands},
+          shift_step{opt.shift_step % opt.npairs},
+          shift_rate{opt.shift_rate},
+          shift_schedule{opt.shift_step != 0 ? opt.peak_drift_interval : 1, opt.peak_drift_jitter, opt.peak_drift_jitter_seed, opt.nqueries},
           showinfo{opt.showinfo},
           noinit{opt.noinit},
           slice_dist{slice_dist},
@@ -584,6 +650,9 @@ private:
     const operation_t pimtree_op_tag;
     const uint64_t scan_width;
     const uint64_t zipf_nr_cands;
+    const uint64_t shift_step;
+    const double shift_rate;
+    const StepSchedule shift_schedule;
     const bool showinfo;
     const bool noinit;
 
@@ -699,7 +768,10 @@ void WorkloadGen<SliceDist, Filter>::generate_queries_impl(const unsigned tid)
             int64_t key;
             do {
                 idx_slice = scramble_mapping[slice_dist(rand_gens[tid], idx_query)];
-                const auto tmp = query_item_dists[idx_slice](rand_gens[tid]);
+                const uint64_t shift = shift_rate != 0.0
+                                           ? static_cast<uint64_t>(std::floor(shift_rate * static_cast<double>(idx_query))) % npairs
+                                           : shift_step * (shift_schedule.step_of(idx_query) % npairs) % npairs;
+                const auto tmp = (query_item_dists[idx_slice](rand_gens[tid]) + shift) % npairs;
                 if (tmp >= npairs)
                     std::cout << "tmp = " << key << ", npairs = " << npairs << std::endl;
                 key = init_keys[tmp];
