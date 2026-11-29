@@ -10,7 +10,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -111,9 +110,9 @@ int main(int argc, char* argv[])
             load[dpu_idx] = result.per_partition[dpu_idx] + result.per_partition[nr_dpus + dpu_idx];
         }
 
-        const size_t max_load = *std::max_element(load.begin(), load.end()), sum_load = std::accumulate(load.begin(), load.end(), 0u);
-        const double avg_load = static_cast<double>(sum_load) / static_cast<double>(nr_dpus),
-                     imbalance = static_cast<double>(max_load) / avg_load;
+        // over the batch's queries per DPU, not the mean of the queries sent, which counts a range spanning DPUs once per DPU
+        const size_t max_load = *std::max_element(load.begin(), load.end());
+        const double imbalance = static_cast<double>(max_load) / (static_cast<double>(current_batch_size) / static_cast<double>(nr_dpus));
         std::cout << "Batch " << batch_idx << ": "
                   << "imbalance = " << imbalance << ", "
                   << "(max load = " << max_load << ")" << std::endl;
